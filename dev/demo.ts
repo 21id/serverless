@@ -86,6 +86,7 @@ function hostEnv(state: State, from: string) {
     WEB_APP_URL: `http://${from}:${state.ports.portal}`,
     DEMO_PORTAL: urls(state).portal,
     DEMO_DOCS_ORIGIN: urls(state).docs,
+    DOCS_ORIGIN: urls(state).docs,
   };
 }
 

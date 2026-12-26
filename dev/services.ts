@@ -102,7 +102,7 @@ if (env.DEMO_DOCS_DIR) {
     // The root redirect and the addresses of this computer, as nginx would serve them.
     if (pathname === "/") return new Response(null, { status: 302, headers: { location: "/en" } });
     if (pathname === "/config.json")
-      return Response.json({ ...built, docsUrl: env.DEMO_DOCS, issuer: `http://127.0.0.1:${env.DEMO_ID_PORT}`, appUrl: env.DEMO_PORTAL });
+      return Response.json({ ...built, docsUrl: env.DEMO_DOCS, issuer: `http://127.0.0.1:${env.DEMO_ID_PORT}`, appUrl: env.DEMO_PORTAL, deployUrl: `http://127.0.0.1:${env.DEMO_APPS_PORT}` });
   });
 }
 if (env.DEMO_SITE_DIR) files(port("DEMO_SITE_PORT"), env.DEMO_SITE_DIR);
