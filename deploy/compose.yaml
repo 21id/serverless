@@ -1,0 +1,73 @@
+# Production. Run from deploy/ with a .env next to this file (see .env.example).
+name: 21id-serverless
+
+services:
+  caddy:
+    image: caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
+    container_name: 21id-caddy
+    restart: unless-stopped
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      - caddy-data:/data
+      - caddy-config:/config
+    networks: [edge, proxy]
+    mem_limit: 128m
+
+  host:
+    build: { context: .., dockerfile: deploy/Dockerfile }
+    image: 21id-serverless:${VERSION:-local}
+    container_name: 21id-host # the runner joins this container to each app network
+    restart: unless-stopped
+    environment:
+      SECRETS_KEY: ${SECRETS_KEY:?}
+      MINI_RUNTIME_TOKEN: ${MINI_RUNTIME_TOKEN:?}
+      HOST_INTERNAL_TOKEN: ${HOST_INTERNAL_TOKEN:?}
+      RUNNER_TOKEN: ${RUNNER_TOKEN:?}
+      EGRESS_BLOCK: ${EGRESS_BLOCK:?}
+      WEB_APP_URL: ${WEB_APP_URL:?}
+      RUNNER_URL: http://runner:7000
+      APPS_DOMAIN: ${APPS_DOMAIN:-21app.uz}
+      PORTAL_ORIGIN: ${PORTAL_ORIGIN:-https://app.21id.uz}
+    volumes: [data:/data]
+    networks: [edge, control, internal, proxy]
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 768m
+    pids_limit: 256
+    logging: { options: { max-size: 10m, max-file: "3" } }
+    depends_on: [runner]
+
+  runner:
+    image: 21id-serverless:${VERSION:-local}
+    command: ["bun", "packages/runner/src/main.ts"]
+    restart: unless-stopped
+    user: root # only to open the Docker socket; every capability is dropped
+    environment:
+      RUNNER_TOKEN: ${RUNNER_TOKEN:?}
+      HOST_CONTAINER: 21id-host
+      RUNTIME: runsc
+    volumes: [/var/run/docker.sock:/var/run/docker.sock]
+    networks: [control]
+    read_only: true
+    tmpfs: [/tmp]
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 128m
+    logging: { options: { max-size: 10m, max-file: "3" } }
+
+networks:
+  edge: {} # Caddy to host, and the host's way out for the egress proxy
+  control: { internal: true } # host to runner only
+  internal: # host and web-app
+    external: true
+    name: ${INTERNAL_NETWORK:-21id-internal}
+  proxy: # Traefik (Dokploy) to Caddy
+    external: true
+    name: ${PROXY_NETWORK:-dokploy-network}
+
+volumes:
+  data: {}
+  caddy-data: {}
+  caddy-config: {}

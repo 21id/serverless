@@ -1,0 +1,39 @@
+# Development on macOS or Linux with plain runc. NOT a sandbox: run only your own code.
+#   docker compose -f deploy/compose.dev.yaml up
+# Apps: http://<slug>.localhost:8080, deploy API: http://deploy.localhost:8080
+name: 21id-serverless-dev
+
+x-bun: &bun
+  image: oven/bun:1.5.0-alpine@sha256:7e147893b5d516a55e86dddb9e2613c9ff255533f43d88ae870f5fc86e897645
+  working_dir: /srv
+  extra_hosts: ["host.docker.internal:host-gateway"]
+
+services:
+  host:
+    <<: *bun
+    container_name: 21id-dev-host
+    command: ["bun", "packages/host/src/main.ts"]
+    ports: ["127.0.0.1:8080:8080"]
+    environment:
+      NODE_ENV: development
+      APPS_DOMAIN: localhost
+      PORTAL_ORIGIN: ${PORTAL_ORIGIN:-http://localhost:5173}
+      SECRETS_KEY: ZGV2LW9ubHktZGV2LW9ubHktZGV2LW9ubHktZGV2LW8=
+      MINI_RUNTIME_TOKEN: ${MINI_RUNTIME_TOKEN:-dev-runtime-token}
+      HOST_INTERNAL_TOKEN: ${HOST_INTERNAL_TOKEN:-dev-internal-token}
+      RUNNER_TOKEN: dev-runner-token
+      RUNNER_URL: http://runner:7000
+      WEB_APP_URL: ${WEB_APP_URL:-http://host.docker.internal:8000}
+    volumes: ["../packages:/srv/packages:ro", "data:/data"]
+  runner:
+    <<: *bun
+    command: ["bun", "packages/runner/src/main.ts"]
+    environment:
+      NODE_ENV: development
+      DEV_INSECURE_RUNTIME: runc
+      RUNNER_TOKEN: dev-runner-token
+      HOST_CONTAINER: 21id-dev-host
+    volumes: ["../packages:/srv/packages:ro", "/var/run/docker.sock:/var/run/docker.sock"]
+
+volumes:
+  data: {}

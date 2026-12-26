@@ -1,0 +1,29 @@
+{
+	# A certificate is requested only for a name the host knows.
+	on_demand_tls {
+		ask http://21id-host:8080/internal/ask
+	}
+	auto_https disable_redirects
+	servers {
+		listener_wrappers {
+			# Traefik passes the client address on with PROXY protocol.
+			proxy_protocol {
+				allow 10.0.0.0/8 172.16.0.0/12 192.168.0.0/16
+			}
+			tls
+		}
+	}
+}
+
+https:// {
+	tls {
+		on_demand
+		# Only TLS-ALPN on 443: port 80 stays with Traefik.
+		issuer acme {
+			disable_http_challenge
+		}
+	}
+	@internal path /internal /internal/*
+	respond @internal 404
+	reverse_proxy 21id-host:8080
+}
