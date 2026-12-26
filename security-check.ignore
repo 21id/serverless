@@ -1,0 +1,1 @@
+R-DOCKER-SOCK deploy/compose*.yaml # only the runner holds the socket, on a private address (deploy/README.md, RULES R-29)
