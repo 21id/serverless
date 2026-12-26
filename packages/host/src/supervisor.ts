@@ -8,14 +8,14 @@ export interface Runner {
   list(): Promise<{ appId: string }[]>;
 }
 
-export interface Instance {
+interface Instance {
   token: string;
   ready: Promise<string>;
   inflight: number;
   lastUsed: number;
 }
 
-export interface SupervisorOptions {
+interface SupervisorOptions {
   runner: Runner;
   env(appId: string, token: string): Record<string, string>;
   maxRunning?: number;

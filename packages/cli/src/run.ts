@@ -1,11 +1,11 @@
-import { join, resolve } from "node:path";
+import { resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { call, login, logout, origins, parseOrigin } from "./auth.ts";
 import { build, LIMITS, type BuildResult } from "./build.ts";
 import { CliError, DEFAULT_ORIGINS, defaultContext, endpoints, type Context } from "./context.ts";
 import { startDev } from "./dev.ts";
 import { init } from "./init.ts";
-import { loadProject, requireAppId, saveConfig, type Project } from "./project.ts";
+import { loadProject, requireAppId, saveConfig } from "./project.ts";
 import { tarGz } from "./tar.ts";
 
 const HELP = `21id: build, run and deploy 21ID mini-apps

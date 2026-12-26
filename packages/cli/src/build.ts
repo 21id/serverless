@@ -22,7 +22,7 @@ export interface BuildResult {
 const HERE = import.meta.dir;
 
 /** Resolution rules: relative files, pinned esm.sh URLs and the SDK. */
-function plugin(project: Project, lock: EsmLock, target: "bun" | "browser", fail: (error: unknown) => never): Bun.BunPlugin {
+function plugin(project: Project, lock: EsmLock, fail: (error: unknown) => never): Bun.BunPlugin {
   const origin = lock.origin;
   return {
     name: "21id",
@@ -96,7 +96,7 @@ async function bundle(
       target,
       format: "esm",
       minify: target === "browser",
-      plugins: [plugin(project, lock, target, fail)],
+      plugins: [plugin(project, lock, fail)],
       throw: false,
     });
     if (failure) throw failure;

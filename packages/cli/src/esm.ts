@@ -1,7 +1,7 @@
 import { join } from "node:path";
 import { CliError, type FetchLike } from "./context.ts";
 
-export const LOCK_FILE = "21id.lock.json";
+const LOCK_FILE = "21id.lock.json";
 
 interface Cached {
   url: string;
@@ -9,7 +9,7 @@ interface Cached {
 }
 
 const sha256 = (text: string) => new Bun.CryptoHasher("sha256").update(text);
-export const integrity = (body: string) => `sha256-${sha256(body).digest("base64")}`;
+const integrity = (body: string) => `sha256-${sha256(body).digest("base64")}`;
 
 const PINNED = /^\/(?:@[\w.-]+\/)?[\w.-]+@\d+\.\d+\.\d+(?:[-+][\w.+-]+)?(?:[/?&]|$)/;
 

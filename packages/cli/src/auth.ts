@@ -2,22 +2,22 @@ import { chmod, mkdir, rename, rm } from "node:fs/promises";
 import { join } from "node:path";
 import { CliError, DEFAULT_ORIGINS, type Context, type Origins } from "./context.ts";
 
-export const CLIENT_ID = "21id-cli";
+const CLIENT_ID = "21id-cli";
 export const SCOPE = "openid profile offline_access apps:manage";
 
-export interface Tokens extends Origins {
+interface Tokens extends Origins {
   access_token: string;
   refresh_token?: string;
   expires_at: number;
 }
 
-export function configDir(env: Context["env"]): string {
+function configDir(env: Context["env"]): string {
   if (env.TWENTYONE_CONFIG_DIR) return env.TWENTYONE_CONFIG_DIR;
   const base = process.platform === "win32" ? env.APPDATA : (env.XDG_CONFIG_HOME ?? (env.HOME && join(env.HOME, ".config")));
   if (!base) throw new CliError("no_config_dir", "Cannot find your config directory", "Set TWENTYONE_CONFIG_DIR");
   return join(base, "21id");
 }
-export const tokenPath = (env: Context["env"]) => join(configDir(env), "token.json");
+const tokenPath = (env: Context["env"]) => join(configDir(env), "token.json");
 
 /** The file is created private, then moved into place, so it is never readable by others. */
 async function save(context: Context, tokens: Tokens): Promise<void> {

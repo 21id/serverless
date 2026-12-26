@@ -7,12 +7,12 @@ import { RpcError } from "./errors.ts";
 import { appDir } from "./store.ts";
 import { readArchive } from "./tar.ts";
 
-export const KEEP_VERSIONS = 5;
-export const SECRET_NAME = /^(?!TWENTYONE_|BUN_|NODE_|LD_)(?!(?:[A-Z0-9_]*_PROXY|PATH|HOME)$)[A-Z][A-Z0-9_]{0,63}$/;
+const KEEP_VERSIONS = 5;
+const SECRET_NAME = /^(?!TWENTYONE_|BUN_|NODE_|LD_)(?!(?:[A-Z0-9_]*_PROXY|PATH|HOME)$)[A-Z][A-Z0-9_]{0,63}$/;
 const LOG_BYTES = 10 * 1024 * 1024;
 const LOG_AGE = 7 * 24 * 3600 * 1000;
 
-export interface Version {
+interface Version {
   version: number;
   created_at: string;
   by: string;
@@ -32,7 +32,7 @@ export interface Schedule {
   match: Cron;
 }
 
-export interface LogEntry {
+interface LogEntry {
   seq: number;
   at: string;
   level: string;
@@ -54,7 +54,7 @@ function writeJson(path: string, value: unknown) {
   renameSync(path + ".tmp", path);
 }
 
-export function parseSchedules(manifest: { schedules?: unknown }): Schedule[] {
+function parseSchedules(manifest: { schedules?: unknown }): Schedule[] {
   const list = manifest.schedules ?? [];
   const bad = (message: string) => new RpcError(422, "invalid_manifest", message);
   if (!Array.isArray(list) || list.length > 5) throw bad("At most 5 schedules");

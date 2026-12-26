@@ -6,7 +6,7 @@ import { PORTAL_ORIGIN } from "./static.ts";
 
 export type Env = Record<string, string | undefined>;
 
-export function strongSecret(env: Env, name: string, production: boolean): string {
+function strongSecret(env: Env, name: string, production: boolean): string {
   const value = env[name] ?? "";
   if (!value) throw new Error(`${name} is required`);
   if (production && (value.length < 32 || new Set(value).size < 12 || /change|example|secret|password|dev|test/i.test(value))) {

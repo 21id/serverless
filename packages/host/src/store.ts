@@ -24,7 +24,7 @@ interface Worker {
   idle?: ReturnType<typeof setTimeout>;
 }
 
-export interface StoreOptions {
+interface StoreOptions {
   timeoutMs?: number;
   maxRssBytes?: number;
 }
