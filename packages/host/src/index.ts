@@ -3,7 +3,7 @@ import { errorResponse, RpcError } from "./errors.ts";
 import { blockList, startEgress, type EgressOptions } from "./egress.ts";
 import { bearer, forwardHeaders, readJsonBody, readLimited } from "./http.ts";
 import { Releases } from "./releases.ts";
-import { PORTAL_ORIGIN, retryPage, serveStatic, staticHeaders } from "./static.ts";
+import { DOCS_ORIGIN, PORTAL_ORIGIN, retryPage, serveStatic, staticHeaders } from "./static.ts";
 import { AppStore } from "./store.ts";
 import { Supervisor, type Runner } from "./supervisor.ts";
 import { ARCHIVE_LIMITS } from "./tar.ts";
@@ -28,6 +28,8 @@ export interface HostOptions {
   appsDomain?: string;
   /** The only web origin, besides Telegram, that may frame apps. */
   portalOrigin?: string;
+  /** The only web origin whose pages may call the deploy API (the docs studio). */
+  docsOrigin?: string;
   deployHost?: string;
   /** Where containers reach the internal and proxy listeners. */
   containerHost?: string;
@@ -48,6 +50,7 @@ export async function startHost(options: HostOptions) {
   const containerHost = options.containerHost ?? "host.internal";
   const hostname = options.listen?.hostname ?? "0.0.0.0";
   const now = options.now ?? Date.now;
+  const docsOrigin = options.docsOrigin ?? DOCS_ORIGIN;
   const pageHeaders = staticHeaders(options.portalOrigin ?? PORTAL_ORIGIN);
   const web = webAppClient(options.webApp, options.runtimeToken);
   const releases = new Releases(options.dataDir, options.secretKey);
@@ -191,7 +194,7 @@ export async function startHost(options: HostOptions) {
   async function inspect(appId: string, resource: "deployments" | "rollback" | "logs" | "usage", request: Request, url: URL): Promise<Response> {
     if (resource === "deployments") {
       const state = releases.state(appId);
-      return Response.json({ items: state.versions.map((v) => ({ ...v, active: v.version === state.active })).reverse() });
+      return Response.json({ items: state.versions.map((v) => ({ ...v, source: v.source === true, active: v.version === state.active })).reverse() });
     }
     if (resource === "rollback") {
       const { version } = await readJsonBody(request, 1024);
@@ -214,9 +217,56 @@ export async function startHost(options: HostOptions) {
     });
   }
 
-  // Deploy API for the CLI.
+  /** The deploy API, readable by the docs studio's pages and no other website. */
+  async function deployApi(request: Request, url: URL): Promise<Response> {
+    const allowed = request.headers.get("origin") === docsOrigin;
+    const preflight = request.method === "OPTIONS" && allowed;
+    const response = preflight
+      ? new Response(null, {
+          status: 204,
+          headers: {
+            "access-control-allow-methods": "GET, POST, PUT, DELETE",
+            "access-control-allow-headers": "authorization, content-type",
+            "access-control-max-age": "600",
+          },
+        })
+      : await deploy(request, url).catch(errorResponse);
+    response.headers.set("vary", "Origin");
+    if (allowed) {
+      response.headers.set("access-control-allow-origin", docsOrigin);
+      response.headers.set("access-control-expose-headers", "content-disposition, retry-after");
+    }
+    return response;
+  }
+
+  /** File listing, one file or everything of a kept version. Always an attachment: it is user content. */
+  function versionFiles(appId: string, version: number, rest: string): Response {
+    const attachment = (body: BodyInit, type: string, name: string) =>
+      new Response(body, {
+        headers: {
+          "content-type": type,
+          "content-disposition": `attachment; filename*=UTF-8''${encodeURIComponent(name)}`,
+          "x-content-type-options": "nosniff",
+          "cache-control": "no-store",
+        },
+      });
+    if (rest === "archive") return attachment(releases.download(appId, version), "application/gzip", `version-${version}.tar.gz`);
+    if (rest === "files") return Response.json(releases.files(appId, version));
+    let path: string;
+    try {
+      path = decodeURIComponent(rest.slice("files/".length));
+    } catch {
+      throw new RpcError(404, "not_found", "No such file");
+    }
+    return attachment(Bun.file(releases.file(appId, version, path)), "application/octet-stream", path.slice(path.lastIndexOf("/") + 1));
+  }
+
+  // Deploy API for the CLI and the docs studio.
   async function deploy(request: Request, url: URL): Promise<Response> {
-    const match = /^\/v1\/apps\/([0-9a-f-]{36})\/(deployments|rollback|logs|api-logs|secrets|usage)(?:\/([^/]+))?$/.exec(url.pathname);
+    const files = /^\/v1\/apps\/([0-9a-f-]{36})\/deployments\/([1-9]\d{0,8})\/(archive|files(?:\/.+)?)$/.exec(url.pathname);
+    const match = files
+      ? ["", files[1]!, "files"]
+      : /^\/v1\/apps\/([0-9a-f-]{36})\/(deployments|rollback|logs|api-logs|secrets|usage)(?:\/([^/]+))?$/.exec(url.pathname);
     if (!match) throw new RpcError(404, "not_found", "Not found");
     const [, appId = "", resource, name] = match;
     const method = request.method;
@@ -234,9 +284,11 @@ export async function startHost(options: HostOptions) {
     const allowedMethods = name ? (resource === "secrets" ? ["PUT", "DELETE"] : []) : resource === "deployments" ? ["GET", "POST"] : resource === "rollback" ? ["POST"] : ["GET"];
     if (!allowedMethods.includes(method)) throw new RpcError(405, "method_not_allowed", "Method not allowed");
     const token = bearer(request);
-    if (!token) throw new RpcError(401, "invalid_token", "Sign in with the 21ID CLI");
+    if (!token) throw new RpcError(401, "invalid_token", "Sign in with 21ID");
     const grant = await web.authorize(token, appId, action);
     if (grant.allowed !== true) throw new RpcError(403, "forbidden", "You cannot manage this application");
+
+    if (files) return versionFiles(appId, Number(files[2]), files[3]!);
 
     if (resource === "deployments" && method === "POST") {
       const version = releases.deploy(appId, await readLimited(request, ARCHIVE_LIMITS.archive), grant.user_id);
@@ -288,7 +340,7 @@ export async function startHost(options: HostOptions) {
     }
     if (host === deployHost) {
       await booted;
-      return deploy(request, url);
+      return deployApi(request, url);
     }
     const page = request.method === "GET" && (request.headers.get("accept")?.includes("text/html") ?? false);
     if (!(await started())) {

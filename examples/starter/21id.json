@@ -1,0 +1,6 @@
+{
+  "slug": "starter",
+  "public": "public",
+  "server": "src/server.ts",
+  "scopes": []
+}

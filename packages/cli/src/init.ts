@@ -93,8 +93,22 @@ const toSlug = (name: string) => {
   return SLUG.test(slug) ? slug : "my-app";
 };
 
+/** The starter is the example app of the repository the CLI runs from. */
+const STARTER = join(import.meta.dir, "../../../examples/starter");
+/** Written by us for every project, or left over from running the example in place. */
+const GENERATED = /^(21id\.json|package\.json|\.gitignore)$|^(node_modules|\.21id)\/|^21id\.lock\.json$/;
+
+async function starterFiles(): Promise<Record<string, string>> {
+  const files: Record<string, string> = {};
+  for (const path of new Bun.Glob("**/*").scanSync(STARTER))
+    if (!GENERATED.test(path)) files[path] = await Bun.file(join(STARTER, path)).text();
+  return files;
+}
+
 /** Writes a small working app. Never overwrites a file. */
-export async function init(dir: string, options: { slug?: string; appId?: string } = {}): Promise<string[]> {
+export async function init(dir: string, options: { slug?: string; appId?: string; template?: string } = {}): Promise<string[]> {
+  if (options.template !== undefined && options.template !== "starter")
+    throw new CliError("unknown_template", `Unknown template "${options.template}"`, "Use --template starter, or no --template");
   const slug = options.slug ?? toSlug(basename(dir));
   if (!SLUG.test(slug)) throw new CliError("invalid_slug", "The slug must be 3-40 lowercase letters, digits or hyphens");
   const config = { appId: options.appId, slug, public: "public", server: "src/server.ts", scopes: [] };
@@ -107,9 +121,7 @@ export async function init(dir: string, options: { slug?: string; appId?: string
         2,
       ) + "\n",
     ".gitignore": "node_modules/\n.21id/\n.env\ntemp-*\n",
-    "public/index.html": INDEX,
-    "public/main.ts": MAIN,
-    "src/server.ts": SERVER,
+    ...(options.template ? await starterFiles() : { "public/index.html": INDEX, "public/main.ts": MAIN, "src/server.ts": SERVER }),
     ...(await sdkFiles()),
   };
   const existing = await readdir(dir, { recursive: true }).catch(() => [] as string[]);

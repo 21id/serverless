@@ -2,6 +2,7 @@ import { statSync } from "node:fs";
 import { join } from "node:path";
 
 export const PORTAL_ORIGIN = "https://app.21id.uz";
+export const DOCS_ORIGIN = "https://docs.21id.uz";
 
 /** Headers of every page we serve: only the portal and Telegram may frame an app. */
 export function staticHeaders(portalOrigin: string) {

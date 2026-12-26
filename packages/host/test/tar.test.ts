@@ -33,3 +33,11 @@ test("refuses oversized content, bombs and corrupt input", () => {
   expect(() => readArchive(Buffer.from("not gzip"))).toThrow("gzip");
   expect(() => readArchive(gzipSync(Buffer.alloc(512, 65)))).toThrow();
 });
+
+test("source has its own caps and no file doubles as a folder", () => {
+  const big = "x".repeat(3 * 1024 * 1024);
+  expect(() => readArchive(targz([["source/a", big], ["source/b", big]]))).toThrow("larger than 5 MB");
+  expect(() => readArchive(targz(Array.from({ length: 501 }, (_, i) => [`source/${i}`, ""] as [string, string])))).toThrow("500 source files");
+  expect(() => readArchive(targz([["source/../server.js", ""]]))).toThrow("Unsafe path");
+  expect(() => readArchive(targz([["source/a", ""], ["source/a/b", ""]]))).toThrow("both a file and a folder");
+});

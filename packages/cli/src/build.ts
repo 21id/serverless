@@ -3,13 +3,15 @@ import { dirname, join, relative } from "node:path";
 import { CliError, endpoints, type Context } from "./context.ts";
 import { EsmLock } from "./esm.ts";
 import { inside, type Project } from "./project.ts";
-import type { ArchiveFile } from "./tar.ts";
+import type { ArchiveFile } from "@21id/host/tar";
 
 export const LIMITS = {
   archive: 25 * 1024 * 1024,
   static: 20 * 1024 * 1024,
   files: 500,
   server: 2 * 1024 * 1024,
+  source: 5 * 1024 * 1024,
+  sourceFiles: 500,
 };
 
 export interface BuildResult {
@@ -190,4 +192,40 @@ export async function build(context: Context, project: Project, options: { updat
   if (staticBytes > LIMITS.static) throw new CliError("too_large", `Static files are ${mib(staticBytes)}; the limit is ${mib(LIMITS.static)}`);
   if (serverBytes > LIMITS.server) throw new CliError("too_large", `The server bundle is ${mib(serverBytes)}; the limit is ${mib(LIMITS.server)}`);
   return { dir: out, files, staticBytes, serverBytes };
+}
+
+/** Not part of a project: hidden files (secrets live in .env), installs, builds, raw material and keys. */
+const NOT_SOURCE = /(^|\/)(\.|(node_modules|dist|temp-[^/]*)(\/|$))|\.(pem|key)$/;
+
+/**
+ * The project as `source/**` archive entries, so it can be read and edited later.
+ * Plain .gitignore patterns are honoured; a build's output folder is left out.
+ */
+export async function sourceFiles(project: Project): Promise<ArchiveFile[]> {
+  const { dir, config } = project;
+  const ignore = await Bun.file(join(dir, ".gitignore")).text().catch(() => "");
+  const ignored = ignore
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line && !/^[#!]/.test(line))
+    .map((line) => new Bun.Glob(line.replace(/^\//, "").replace(/\/$/, "")));
+  if (config.build) ignored.push(new Bun.Glob(relative(dir, inside(dir, config.public))));
+  const files: ArchiveFile[] = [];
+  let bytes = 0;
+  async function visit(prefix: string) {
+    for (const entry of await readdir(join(dir, prefix), { withFileTypes: true })) {
+      const path = prefix ? `${prefix}/${entry.name}` : entry.name;
+      if (NOT_SOURCE.test(path) || ignored.some((glob) => glob.match(path) || glob.match(entry.name))) continue;
+      if (entry.isDirectory()) await visit(path);
+      else if (entry.isFile()) {
+        const data = await Bun.file(join(dir, path)).bytes();
+        bytes += data.length;
+        files.push({ path: `source/${path}`, data });
+        if (bytes > LIMITS.source || files.length > LIMITS.sourceFiles)
+          throw new CliError("too_large", `The source is over ${mib(LIMITS.source)} or ${LIMITS.sourceFiles} files`, "List large local files in .gitignore");
+      }
+    }
+  }
+  await visit("");
+  return files.sort((a, b) => (a.path < b.path ? -1 : 1));
 }

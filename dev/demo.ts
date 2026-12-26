@@ -85,6 +85,7 @@ function hostEnv(state: State, from: string) {
     RUNNER_URL: `http://${from}:${state.ports.runner}`,
     WEB_APP_URL: `http://${from}:${state.ports.portal}`,
     DEMO_PORTAL: urls(state).portal,
+    DEMO_DOCS_ORIGIN: urls(state).docs,
   };
 }
 

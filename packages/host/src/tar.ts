@@ -1,4 +1,4 @@
-import { gunzipSync } from "node:zlib";
+import { gunzipSync, gzipSync } from "node:zlib";
 import { RpcError } from "./errors.ts";
 
 export const ARCHIVE_LIMITS = {
@@ -7,6 +7,8 @@ export const ARCHIVE_LIMITS = {
   staticFiles: 500,
   server: 2 * 1024 * 1024,
   manifest: 64 * 1024,
+  sourceBytes: 5 * 1024 * 1024,
+  sourceFiles: 500,
 };
 
 const bad = (message: string) => new RpcError(422, "invalid_archive", message);
@@ -17,7 +19,7 @@ export function readArchive(archive: Uint8Array): Map<string, Uint8Array> {
   if (archive.length > ARCHIVE_LIMITS.archive) throw tooLarge("The archive is larger than 25 MB");
   let tar: Buffer;
   try {
-    tar = gunzipSync(archive, { maxOutputLength: 26 * 1024 * 1024 });
+    tar = gunzipSync(archive, { maxOutputLength: 30 * 1024 * 1024 });
   } catch (error) {
     if ((error as { code?: string }).code === "ERR_BUFFER_TOO_LARGE") throw tooLarge("The archive unpacks to too much");
     throw bad("Not a gzip archive");
@@ -26,6 +28,8 @@ export function readArchive(archive: Uint8Array): Map<string, Uint8Array> {
   const seen = new Set<string>();
   let staticBytes = 0;
   let staticFiles = 0;
+  let sourceBytes = 0;
+  let sourceFiles = 0;
   let longName: string | undefined;
   for (let offset = 0; offset + 512 <= tar.length; ) {
     const header = tar.subarray(offset, offset + 512);
@@ -50,7 +54,7 @@ export function readArchive(archive: Uint8Array): Map<string, Uint8Array> {
     if (name === "" || name === ".") continue;
     safePath(name);
     if (type === "5") {
-      if (name !== "public" && !name.startsWith("public/")) throw bad(`Unexpected directory ${JSON.stringify(name)}`);
+      if (!/^(public|source)(\/|$)/.test(name)) throw bad(`Unexpected directory ${JSON.stringify(name)}`);
       continue;
     }
     const key = name.toLowerCase();
@@ -60,6 +64,10 @@ export function readArchive(archive: Uint8Array): Map<string, Uint8Array> {
       staticBytes += size;
       if (++staticFiles > ARCHIVE_LIMITS.staticFiles) throw tooLarge("More than 500 static files");
       if (staticBytes > ARCHIVE_LIMITS.staticBytes) throw tooLarge("Static files are larger than 20 MB");
+    } else if (name.startsWith("source/")) {
+      sourceBytes += size;
+      if (++sourceFiles > ARCHIVE_LIMITS.sourceFiles) throw tooLarge("More than 500 source files");
+      if (sourceBytes > ARCHIVE_LIMITS.sourceBytes) throw tooLarge("Source files are larger than 5 MB");
     } else if (name === "server.js") {
       if (size > ARCHIVE_LIMITS.server) throw tooLarge("server.js is larger than 2 MB");
     } else if (name === "manifest.json") {
@@ -69,10 +77,15 @@ export function readArchive(archive: Uint8Array): Map<string, Uint8Array> {
     }
     files.set(name, body);
   }
+  for (const key of seen) {
+    for (let at = key.lastIndexOf("/"); at > 0; at = key.lastIndexOf("/", at - 1)) {
+      if (seen.has(key.slice(0, at))) throw bad(`${JSON.stringify(key.slice(0, at))} is both a file and a folder`);
+    }
+  }
   return files;
 }
 
-function safePath(name: string) {
+export function safePath(name: string) {
   const parts = name.split("/");
   if (
     name.length > 255 ||
@@ -116,4 +129,57 @@ function paxPath(body: Buffer): string | undefined {
     offset += length;
   }
   return path;
+}
+
+// Writing
+
+export interface ArchiveFile {
+  path: string;
+  data: Uint8Array;
+}
+
+const BLOCK = 512;
+const encoder = new TextEncoder();
+
+/** ustar keeps long paths in two fields, split at a slash. */
+function splitPath(path: string): [name: string, prefix: string] {
+  if (encoder.encode(path).length <= 100) return [path, ""];
+  for (let at = path.indexOf("/"); at !== -1; at = path.indexOf("/", at + 1)) {
+    const prefix = path.slice(0, at);
+    const name = path.slice(at + 1);
+    if (encoder.encode(prefix).length <= 155 && encoder.encode(name).length <= 100) return [name, prefix];
+  }
+  throw new RpcError(422, "path_too_long", `${path} is too long to archive`);
+}
+
+function header(path: string, size: number): Uint8Array {
+  const block = new Uint8Array(BLOCK);
+  const write = (text: string, at: number) => block.set(encoder.encode(text), at);
+  const octal = (value: number, at: number, width: number) => write(value.toString(8).padStart(width - 1, "0"), at);
+  const [name, prefix] = splitPath(path);
+  write(name, 0);
+  octal(0o644, 100, 8);
+  octal(0, 108, 8);
+  octal(0, 116, 8);
+  octal(size, 124, 12);
+  octal(0, 136, 12);
+  write("        ", 148);
+  write("0", 156);
+  write("ustar\x0000", 257);
+  write(prefix, 345);
+  octal(block.reduce((sum, byte) => sum + byte, 0), 148, 7);
+  return block;
+}
+
+/** Deterministic tar.gz with regular files only, no owner names or times. */
+export function tarGz(files: ArchiveFile[]): Uint8Array<ArrayBuffer> {
+  const size = files.reduce((sum, f) => sum + BLOCK + Math.ceil(f.data.length / BLOCK) * BLOCK, 2 * BLOCK);
+  const tar = new Uint8Array(size);
+  let at = 0;
+  for (const { path, data } of files) {
+    tar.set(header(path, data.length), at);
+    tar.set(data, at + BLOCK);
+    at += BLOCK + Math.ceil(data.length / BLOCK) * BLOCK;
+  }
+  return gzipSync(tar);
 }

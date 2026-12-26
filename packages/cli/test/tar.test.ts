@@ -1,6 +1,6 @@
 import { expect, test } from "bun:test";
 import { join } from "node:path";
-import { tarGz } from "../src/tar.ts";
+import { tarGz } from "@21id/host/tar";
 import { tempDir } from "./helpers.ts";
 
 test("the archive holds exactly the given regular files, long paths included", async () => {

@@ -28,6 +28,7 @@ services:
       RUNNER_URL: http://runner:7000
       APPS_DOMAIN: ${APPS_DOMAIN:-21app.uz}
       PORTAL_ORIGIN: ${PORTAL_ORIGIN:-https://app.21id.uz}
+      DOCS_ORIGIN: ${DOCS_ORIGIN:-https://docs.21id.uz}
     volumes: [data:/data]
     networks: [edge, control, internal, proxy]
     read_only: true

@@ -335,3 +335,72 @@ test("a suspended app disappears", async () => {
   await Bun.sleep(100);
   expect(processes.has(APP_A)).toBe(false);
 });
+
+test("an owner reads the source and public files of a version, and nothing else", async () => {
+  const app = ids[5]!;
+  const old = (await (await deploy(app, bundle(app))).json()) as { version: number };
+  const next = (await (await deploy(app, bundle(app, "export default {}", {}, [["source/src/a b.ts", "const a = 1;"]]))).json()) as { version: number };
+  const at = (version: number, rest: string, token?: string) => manage(app, `deployments/${version}/${rest}`, {}, token);
+
+  const { items } = (await (await manage(app, "deployments")).json()) as { items: { version: number; source: boolean }[] };
+  expect(items.slice(0, 2).map((v) => [v.version, v.source])).toEqual([[next.version, true], [old.version, false]]);
+  expect(await (await at(next.version, "files")).json()).toEqual({
+    version: next.version,
+    source: true,
+    items: [
+      { path: "public/index.html", size: `<h1>${app}</h1>`.length },
+      { path: "source/src/a b.ts", size: 12 },
+    ],
+  });
+  const read = await at(next.version, "files/source/src/a%20b.ts");
+  expect(await read.text()).toBe("const a = 1;");
+  expect(read.headers.get("content-type")).toBe("application/octet-stream");
+  expect(read.headers.get("content-disposition")).toStartWith("attachment");
+  expect((await at(old.version, "files/public/index.html")).status).toBe(200);
+  const { readArchive } = await import("../src/tar.ts");
+  const all = readArchive(new Uint8Array(await (await at(next.version, "archive")).arrayBuffer()));
+  expect([...all.keys()]).toEqual(["public/index.html", "source/src/a b.ts"]);
+
+  // Source is never served to visitors.
+  expect((await get("app5.21app.uz", "/src/a%20b.ts")).status).toBe(404);
+  expect((await get("app5.21app.uz", "/source/src/a%20b.ts")).status).toBe(404);
+
+  // Only the manager of this very app.
+  for (const rest of ["files", "files/source/src/a%20b.ts", "archive"])
+    expect((await at(next.version, rest, "owner-" + APP_A)).status).toBe(403);
+  expect((await manage(APP_A, `deployments/${next.version + 40}/files`)).status).toBe(404);
+
+  const base = `/v1/apps/${app}/deployments/${next.version}/files/`;
+  for (const path of [
+    "server.js",
+    "manifest.json",
+    "source/../server.js",
+    "source/%2e%2e/server.js",
+    "source%2F..%2Fserver.js",
+    "source/..%2F..%2F..%2Fstate.json",
+    "source/%5C..%5Cserver.js",
+    "public/%00",
+    "public/%zz",
+    "/etc/passwd",
+    "source/src",
+  ]) {
+    const answer = await raw(host.publicUrl, `GET ${base}${path} HTTP/1.1\r\nHost: deploy.21app.uz\r\nAuthorization: Bearer owner-${app}\r\nConnection: close\r\n\r\n`);
+    expect([path, answer.split("\r\n")[0]]).toEqual([path, "HTTP/1.1 404 Not Found"]);
+  }
+});
+
+test("only the docs studio's pages may read the deploy API from a browser", async () => {
+  const ask = (origin: string, init: RequestInit = {}) =>
+    get("deploy.21app.uz", `/v1/apps/${APP_A}/deployments`, { ...init, headers: { origin, ...init.headers } });
+  const preflight = await ask("https://docs.21id.uz", { method: "OPTIONS" });
+  expect(preflight.status).toBe(204);
+  expect(preflight.headers.get("access-control-allow-origin")).toBe("https://docs.21id.uz");
+  expect(preflight.headers.get("access-control-allow-headers")).toContain("authorization");
+  const refused = await ask("https://docs.21id.uz");
+  expect([refused.status, refused.headers.get("access-control-allow-origin")]).toEqual([401, "https://docs.21id.uz"]);
+  for (const origin of ["https://evil.example", "https://app0.21app.uz", "null"]) {
+    const other = await ask(origin, { method: "OPTIONS" });
+    expect(other.ok).toBe(false);
+    expect(other.headers.get("access-control-allow-origin")).toBeNull();
+  }
+});

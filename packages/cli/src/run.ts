@@ -1,12 +1,12 @@
 import { resolve } from "node:path";
 import { parseArgs } from "node:util";
+import { tarGz } from "@21id/host/tar";
 import { call, login, logout, origins, parseOrigin } from "./auth.ts";
-import { build, LIMITS, type BuildResult } from "./build.ts";
+import { build, LIMITS, sourceFiles, type BuildResult } from "./build.ts";
 import { CliError, DEFAULT_ORIGINS, defaultContext, endpoints, type Context } from "./context.ts";
 import { startDev } from "./dev.ts";
 import { init } from "./init.ts";
 import { loadProject, requireAppId, saveConfig } from "./project.ts";
-import { tarGz } from "./tar.ts";
 
 const HELP = `21id: build, run and deploy 21ID mini-apps
 
@@ -20,11 +20,11 @@ Account
   apps                  List your 21ID apps
 
 Project
-  init [folder]         Create a new app (--slug, --app)
+  init [folder]         Create a new app (--slug, --app, --template starter)
   link [app]            Connect this folder to a hosted 21ID app
   dev                   Run locally with a fake student (--port, default 4321)
   build                 Build into .21id/out (--update-lock)
-  deploy                Build and publish (--update-lock)
+  deploy                Build and publish, with the source (--update-lock)
   rollback [version]    Go back to an earlier version
   logs                  Server logs (--follow)
   api-logs              21ID and School 21 calls made by the app
@@ -45,6 +45,7 @@ const OPTIONS = {
   app: { type: "string" },
   dir: { type: "string" },
   slug: { type: "string" },
+  template: { type: "string" },
   issuer: { type: "string" },
   api: { type: "string" },
   deploy: { type: "string" },
@@ -54,7 +55,7 @@ const OPTIONS = {
   "update-lock": { type: "boolean" },
 } as const;
 
-type Flags = Partial<{ issuer: string; api: string; deploy: string; app: string; dir: string; slug: string; port: string; follow: boolean; "no-open": boolean; "update-lock": boolean }>;
+type Flags = Partial<{ issuer: string; api: string; deploy: string; app: string; dir: string; slug: string; template: string; port: string; follow: boolean; "no-open": boolean; "update-lock": boolean }>;
 
 /** A finished command: `data` for --json, `text` for people. */
 interface Result {
@@ -128,7 +129,7 @@ async function command(context: Context, name: string, args: string[], flags: Fl
     }
     case "init": {
       const target = resolve(dir, args[0] ?? ".");
-      const files = await init(target, { slug: flags.slug, appId: flags.app });
+      const files = await init(target, { slug: flags.slug, appId: flags.app, template: flags.template });
       return {
         data: { dir: target, files },
         text: `Created ${files.length} files in ${target}\nNext: cd ${args[0] ?? "."} && 21id dev`,
@@ -175,7 +176,7 @@ async function command(context: Context, name: string, args: string[], flags: Fl
       const current = await project();
       const id = requireAppId(current, flags.app);
       const result = await build(context, { ...current, config: { ...current.config, appId: id } }, { updateLock: flags["update-lock"] });
-      const archive = tarGz(result.files);
+      const archive = tarGz([...result.files, ...(await sourceFiles(current))]);
       if (archive.length > LIMITS.archive) throw new CliError("too_large", "The archive is over 25 MB");
       const version = await call(context, `${deploy}/v1/apps/${encodeURIComponent(id)}/deployments`, {
         method: "POST",

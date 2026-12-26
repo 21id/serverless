@@ -14,10 +14,30 @@ const serve = (number: number, fetch: (request: Request) => Response | Promise<R
 // Fake Hydra: every CLI sign-in is the demo app owner; clients are only remembered.
 const OWNER = "21de00000000000000000002";
 const clients = new Map<string, unknown>();
-// Token -> when its sign-in happened; deploys require a recent one.
-const tokens = new Map<string, number>();
+// Token -> its client and when the sign-in happened; deploys require a recent one.
+const tokens = new Map<string, { client: string; at: number }>();
+// The docs studio signs in in the browser: every visit is the same owner, without a page.
+const codes = new Map<string, string>();
+const DOCS = env.DEMO_DOCS ?? "";
+const fromDocs = (response: Response) => {
+  response.headers.set("access-control-allow-origin", DOCS);
+  response.headers.set("access-control-allow-headers", "authorization, content-type");
+  return response;
+};
 serve(port("DEMO_ID_PORT"), async (request) => {
-  const { pathname } = new URL(request.url);
+  const url = new URL(request.url);
+  const { pathname } = url;
+  if (pathname === "/oauth2/auth") {
+    const target = URL.parse(url.searchParams.get("redirect_uri") ?? "");
+    if (!DOCS || target?.origin !== DOCS) return new Response("Unknown redirect_uri", { status: 400 });
+    const code = crypto.randomUUID();
+    codes.set(code, url.searchParams.get("client_id") ?? "");
+    target.searchParams.set("code", code);
+    target.searchParams.set("state", url.searchParams.get("state") ?? "");
+    return Response.redirect(target.href, 302);
+  }
+  if (request.method === "OPTIONS") return fromDocs(new Response(null, { status: 204 }));
+  if (pathname === "/userinfo") return fromDocs(Response.json({ sub: OWNER, nickname: "owner" }));
   // Fake Telegram: a few chats have blocked the bot.
   if (pathname.startsWith("/bot")) {
     const form = await request.formData();
@@ -29,16 +49,20 @@ serve(port("DEMO_ID_PORT"), async (request) => {
   if (pathname === "/oauth2/device/auth")
     return Response.json({ device_code: "demo", user_code: "DEMO-DEMO", verification_uri: "http://127.0.0.1/demo", interval: 1, expires_in: 60 });
   if (pathname === "/oauth2/token") {
+    const form = new URLSearchParams(await request.text());
     const token = crypto.randomUUID();
-    tokens.set(token, Math.floor(Date.now() / 1000));
-    return Response.json({ access_token: token, refresh_token: crypto.randomUUID(), expires_in: 86_400 });
+    const client = codes.get(form.get("code") ?? "") ?? "21id-cli";
+    codes.delete(form.get("code") ?? "");
+    tokens.set(token, { client, at: Math.floor(Date.now() / 1000) });
+    return fromDocs(Response.json({ access_token: token, refresh_token: crypto.randomUUID(), token_type: "bearer", expires_in: 86_400 }));
   }
-  if (pathname === "/oauth2/revoke") return new Response(null);
+  if (pathname === "/oauth2/revoke") return fromDocs(new Response(null));
   if (pathname === "/admin/oauth2/introspect") {
     const token = new URLSearchParams(await request.text()).get("token") ?? "";
+    const known = tokens.get(token);
     return Response.json(
-      tokens.has(token)
-        ? { active: true, client_id: "21id-cli", sub: OWNER, scope: "openid profile offline_access apps:manage", ext: { auth_time: tokens.get(token) } }
+      known
+        ? { active: true, client_id: known.client, sub: OWNER, scope: "openid profile offline_access apps:manage", ext: { auth_time: known.at } }
         : { active: false },
     );
   }

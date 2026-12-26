@@ -17,6 +17,7 @@ export function demoHost(runner: Runner, options: { dataDir: string; listen: Lis
     appsDomain: "localhost",
     deployHost: "127.0.0.1",
     portalOrigin: env.DEMO_PORTAL!,
+    docsOrigin: env.DEMO_DOCS_ORIGIN,
   });
 }
 

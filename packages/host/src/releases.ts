@@ -1,16 +1,17 @@
 // Everything on disk that belongs to one app: versions, secrets and logs.
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from "node:crypto";
-import { appendFileSync, mkdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
-import { dirname, join } from "node:path";
+import { appendFileSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { dirname, join, relative, sep } from "node:path";
 import { parseCron, type Cron } from "./cron.ts";
 import { RpcError } from "./errors.ts";
 import { appDir } from "./store.ts";
-import { readArchive } from "./tar.ts";
+import { readArchive, safePath, tarGz } from "./tar.ts";
 
 const KEEP_VERSIONS = 5;
 const SECRET_NAME = /^(?!TWENTYONE_|BUN_|NODE_|LD_)(?!(?:[A-Z0-9_]*_PROXY|PATH|HOME)$)[A-Z][A-Z0-9_]{0,63}$/;
 const LOG_BYTES = 10 * 1024 * 1024;
 const LOG_AGE = 7 * 24 * 3600 * 1000;
+const READABLE = /^(source|public)\//;
 
 interface Version {
   version: number;
@@ -18,6 +19,8 @@ interface Version {
   by: string;
   size: number;
   hash: string;
+  /** False for versions uploaded without source/**: only their public files can be read. */
+  source?: boolean;
 }
 
 interface State {
@@ -117,6 +120,7 @@ export class Releases {
       by,
       size: archive.length,
       hash: createHash("sha256").update(archive).digest("hex"),
+      source: files.keys().some((name) => name.startsWith("source/")),
     };
     state.last = state.active = version;
     state.versions.push(entry);
@@ -146,6 +150,43 @@ export class Releases {
   activeDir(appId: string): string | null {
     const { active } = this.state(appId);
     return active === null ? null : this.#path(appId, "versions", String(active));
+  }
+
+  // The files of a kept version that its owner may read: source/** and public/**.
+
+  #version(appId: string, version: number) {
+    const found = this.state(appId).versions.find((v) => v.version === version);
+    if (!found) throw new RpcError(404, "not_found", "No such version");
+    return { source: found.source === true, root: this.#path(appId, "versions", String(found.version)) };
+  }
+
+  files(appId: string, version: number) {
+    const { source, root } = this.#version(appId, version);
+    const items = readdirSync(root, { recursive: true, withFileTypes: true })
+      .filter((entry) => entry.isFile())
+      .map((entry) => relative(root, join(entry.parentPath, entry.name)).replaceAll(sep, "/"))
+      .filter((path) => READABLE.test(path))
+      .sort()
+      .map((path) => ({ path, size: statSync(join(root, path)).size }));
+    return { version, source, items };
+  }
+
+  /** Full path of one readable file. */
+  file(appId: string, version: number, path: string): string {
+    const { root } = this.#version(appId, version);
+    const missing = new RpcError(404, "not_found", "No such file");
+    try {
+      safePath(path);
+      if (!READABLE.test(path) || !statSync(join(root, path)).isFile()) throw missing;
+    } catch {
+      throw missing;
+    }
+    return join(root, path);
+  }
+
+  download(appId: string, version: number): Uint8Array<ArrayBuffer> {
+    const root = this.#path(appId, "versions", String(version));
+    return tarGz(this.files(appId, version).items.map(({ path }) => ({ path, data: readFileSync(join(root, path)) })));
   }
 
   schedules(appId: string): Schedule[] {

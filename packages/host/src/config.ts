@@ -2,7 +2,7 @@
 import { lookup } from "node:dns/promises";
 import { isIP } from "node:net";
 import { isPublicAddress } from "./egress.ts";
-import { PORTAL_ORIGIN } from "./static.ts";
+import { DOCS_ORIGIN, PORTAL_ORIGIN } from "./static.ts";
 
 export type Env = Record<string, string | undefined>;
 
@@ -33,12 +33,17 @@ export async function hostConfig(env: Env, resolve = async (host: string) => (aw
   if (production && (internalToken === runtimeToken || internalToken === runnerToken)) {
     throw new Error("HOST_INTERNAL_TOKEN must differ from the other tokens");
   }
-  const portalOrigin = env.PORTAL_ORIGIN || PORTAL_ORIGIN;
-  // It is written into a header, so it must be exactly an origin.
-  if (!URL.canParse(portalOrigin) || new URL(portalOrigin).origin !== portalOrigin || !/^https?:/.test(portalOrigin)) {
-    throw new Error("PORTAL_ORIGIN must be an origin such as https://app.21id.uz");
-  }
-  if (production && !portalOrigin.startsWith("https:")) throw new Error("PORTAL_ORIGIN must use https");
+  // Both are written into headers, so each must be exactly an origin.
+  const origin = (name: string, fallback: string) => {
+    const value = env[name] || fallback;
+    if (!URL.canParse(value) || new URL(value).origin !== value || !/^https?:/.test(value)) {
+      throw new Error(`${name} must be an origin such as ${fallback}`);
+    }
+    if (production && !value.startsWith("https:")) throw new Error(`${name} must use https`);
+    return value;
+  };
+  const portalOrigin = origin("PORTAL_ORIGIN", PORTAL_ORIGIN);
+  const docsOrigin = origin("DOCS_ORIGIN", DOCS_ORIGIN);
   const runnerUrl = required("RUNNER_URL");
   const egressBlock = (env.EGRESS_BLOCK ?? "").split(",").map((v) => v.trim()).filter(Boolean);
   if (production) {
@@ -58,6 +63,7 @@ export async function hostConfig(env: Env, resolve = async (host: string) => (aw
     runnerUrl,
     webApp: { url: required("WEB_APP_URL") },
     portalOrigin,
+    docsOrigin,
     appsDomain: env.APPS_DOMAIN || "21app.uz",
     deployHost: env.DEPLOY_HOST || undefined,
     maxRunning: Number(env.MAX_RUNNING) || 5,
