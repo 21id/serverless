@@ -13,6 +13,8 @@ const DIR = join(import.meta.dir, ".demo");
 const STATE = join(DIR, "state.json");
 const LABEL = "uz.21id.demo";
 const PYTHON = join(UPGRADE, "web-app/.venv/bin/python");
+const BOT_PYTHON = join(UPGRADE, "bot/.venv/bin/python");
+const DOCS = join(UPGRADE, "docs/build/client");
 
 interface State {
   run: string;
@@ -21,7 +23,6 @@ interface State {
   secrets: Record<"runtime" | "runner" | "internal" | "key" | "otp" | "launch" | "mini" | "widget", string>;
   mongo: string;
   redis: string;
-  docs?: string;
   site?: string;
   pids: number[];
   apps: string[];
@@ -121,6 +122,13 @@ async function launch(state: State) {
     PYTHONDONTWRITEBYTECODE: "1",
   });
   await until("Web app", async () => (await fetch(`${urls(state).portal}/api/config`)).ok);
+  background("bot", BOT_PYTHON, [join(import.meta.dir, "bot.py")], {
+    MONGO_URI: state.mongo,
+    MONGO_DB: "demo",
+    REDIS_URL: state.redis,
+    TELEGRAM_API: urls(state).id,
+    PYTHONDONTWRITEBYTECODE: "1",
+  });
   background("services", process.execPath, [join(import.meta.dir, "services.ts")], {
     ...hostEnv(state, "127.0.0.1"),
     DEMO_MODE: state.mode,
@@ -129,7 +137,8 @@ async function launch(state: State) {
     DEMO_DOCS_PORT: String(state.ports.docs),
     DEMO_SITE_PORT: String(state.ports.site),
     DEMO_APPS_PORT: String(state.ports.apps),
-    ...(state.docs && { DEMO_DOCS_DIR: state.docs }),
+    DEMO_DOCS_DIR: DOCS,
+    DEMO_DOCS: urls(state).docs,
     ...(state.site && { DEMO_SITE_DIR: state.site }),
     ...(state.mode === "docker" && {
       DEV_INSECURE_RUNTIME: "runc",
@@ -229,22 +238,47 @@ async function publish(state: State, owner: Portal, admin: Portal, source: strin
   return app.id as string;
 }
 
-function buildDocs(state: State) {
-  const docs = join(UPGRADE, "auth-api/docs");
-  const source = join(DIR, "docs-source");
-  cpSync(join(docs, "site"), source, { recursive: true });
-  const config = JSON.parse(readFileSync(join(source, "config.json"), "utf8"));
-  Object.assign(config, { appUrl: urls(state).portal, issuer: urls(state).id, docsUrl: urls(state).docs });
-  writeFileSync(join(source, "config.json"), JSON.stringify(config));
-  const out = join(DIR, "docs");
-  run(PYTHON, ["-B", "-c", "import sys,pathlib;sys.path.insert(0,sys.argv[1]);import build;build.SITE=pathlib.Path(sys.argv[2]);build.build(pathlib.Path(sys.argv[3]))", docs, source, out]);
-  return out;
+/** What an administrator should find waiting: messages, app requests and reports. */
+async function history(state: State, admin: Portal) {
+  const { portal } = urls(state);
+  for (const [nickname, name] of [["alzim", "Peer Review Queue"], ["bezim", "Cluster Seats"], ["dazim", "Lunch Radar"]] as const) {
+    const domain = `${nickname}.example.com`;
+    await (await signIn(portal, nickname))("POST", "/api/apps", {
+      name,
+      description: "A student project waiting for review.",
+      url: `https://${domain}/`,
+      domain,
+      redirect_uri: `https://${domain}/callback`,
+      privacy_url: `https://${domain}/privacy`,
+      tos_url: `https://${domain}/terms`,
+      scopes: ["openid", "profile"],
+    });
+  }
+  const reporter = await signIn(portal, "elzim");
+  const { items } = await reporter("GET", "/api/mini-apps");
+  await reporter("POST", `/api/mini-apps/${items[0].id}/report`, { reason: "The wall shows a rude note." });
+
+  const news = await admin("POST", "/api/admin/broadcasts", {
+    title: "Autumn hackathon",
+    texts: { en: "The hackathon starts on Friday at 18:00.", ru: "Хакатон начнётся в пятницу в 18:00." },
+    button: { labels: { en: "Details", ru: "Подробнее" }, url: "https://example.com/hackathon" },
+    audience: {},
+  });
+  await admin("POST", `/api/admin/broadcasts/${news.id}/send`, { revision: news.revision });
+  const welcome = await admin("POST", "/api/admin/broadcasts", {
+    title: "Welcome to 21ID",
+    texts: { en: "Welcome! Your student card is ready on the portal.", ru: "Добро пожаловать! Ваша карта уже на портале." },
+  });
+  await admin("PATCH", `/api/admin/broadcasts/${welcome.id}/default`, { is_default: true });
+  await until("Broadcast delivery", async () => (await admin("GET", `/api/admin/broadcasts/${news.id}`)).status === "sent", 60);
 }
 
 async function start() {
   if (load()) throw new Error("The demo is already set up: use `restart` or `stop`");
   for (const [path, hint] of [
     [PYTHON, "web-app's virtualenv (uv sync)"],
+    [BOT_PYTHON, "the bot's virtualenv"],
+    [join(DOCS, "config.json"), "the built docs (bun run build in docs)"],
     [join(UPGRADE, "web-app/frontend/dist/index.html"), "the built portal (npm run build in web-app/frontend)"],
   ]) if (!existsSync(path!)) throw new Error(`Missing ${hint}: ${path}`);
   for (const image of ["mongo:7", "redis:7"]) docker("image", "inspect", image, "--format", "ok");
@@ -278,13 +312,15 @@ async function start() {
   const published = (part: string, port: number) => docker("port", name(part), String(port)).split("\n")[0]!;
 
   // Data in memory: nothing is left on disk, and `restart` keeps these running.
-  container("mongo", ["-p", "127.0.0.1::27017", "--tmpfs", "/data/db", "--tmpfs", "/data/configdb", "mongo:7", "--wiredTigerCacheSizeGB", "0.25"]);
+  // A one-member replica set: web-app uses transactions (card issuance).
+  container("mongo", ["-p", "127.0.0.1::27017", "--tmpfs", "/data/db", "--tmpfs", "/data/configdb", "mongo:7", "--wiredTigerCacheSizeGB", "0.25", "--replSet", "rs0", "--oplogSize", "50"]);
   container("redis", ["-p", "127.0.0.1::6379", "--tmpfs", "/data", "redis:7", "redis-server", "--save", ""]);
   state.mongo = `mongodb://${published("mongo", 27017)}/?directConnection=true`;
   state.redis = `redis://${published("redis", 6379)}/0`;
-  await until("MongoDB", () => run("docker", ["exec", name("mongo"), "mongosh", "--quiet", "--eval", "db.runCommand({ping:1}).ok"], { quiet: true }) === "1", 60);
-
-  state.docs = buildDocs(state);
+  const mongosh = (script: string) => run("docker", ["exec", name("mongo"), "mongosh", "--quiet", "--eval", script], { quiet: true });
+  await until("MongoDB", () => mongosh("db.runCommand({ping:1}).ok") === "1", 60);
+  mongosh("rs.initiate({_id:'rs0',members:[{_id:0,host:'127.0.0.1:27017'}]})");
+  await until("MongoDB primary", () => mongosh("db.hello().isWritablePrimary") === "true", 60);
   const site = join(UPGRADE, "site");
   if (existsSync(join(site, "node_modules/vite"))) {
     state.site = join(DIR, "site");
@@ -319,6 +355,7 @@ async function start() {
       console.warn(`stats-app was not deployed: ${(error as Error).message}`);
     }
   }
+  await history(state, admin);
   state.ready = true;
   save(state);
   report(state);

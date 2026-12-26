@@ -18,6 +18,14 @@ const clients = new Map<string, unknown>();
 const tokens = new Map<string, number>();
 serve(port("DEMO_ID_PORT"), async (request) => {
   const { pathname } = new URL(request.url);
+  // Fake Telegram: a few chats have blocked the bot.
+  if (pathname.startsWith("/bot")) {
+    const form = await request.formData();
+    const chat = Number(form.get("chat_id"));
+    if (chat % 19 === 0)
+      return Response.json({ ok: false, error_code: 403, description: "Forbidden: bot was blocked by the user" }, { status: 403 });
+    return Response.json({ ok: true, result: { message_id: 1, date: Math.floor(Date.now() / 1000), chat: { id: chat, type: "private" }, text: "sent" } });
+  }
   if (pathname === "/oauth2/device/auth")
     return Response.json({ device_code: "demo", user_code: "DEMO-DEMO", verification_uri: "http://127.0.0.1/demo", interval: 1, expires_in: 60 });
   if (pathname === "/oauth2/token") {
@@ -48,9 +56,12 @@ serve(port("DEMO_ID_PORT"), async (request) => {
 });
 
 /** A built static folder, with `index.html` for directories. */
-function files(number: number, root: string) {
+function files(number: number, root: string, special?: (pathname: string) => Response | undefined) {
   serve(number, (request) => {
-    let file = resolve(root, "." + decodeURIComponent(new URL(request.url).pathname));
+    const pathname = decodeURIComponent(new URL(request.url).pathname);
+    const answer = special?.(pathname);
+    if (answer) return answer;
+    let file = resolve(root, "." + pathname);
     if (file !== root && !file.startsWith(root + "/")) return new Response("Not found", { status: 404 });
     try {
       if (statSync(file).isDirectory()) file = join(file, "index.html");
@@ -61,7 +72,15 @@ function files(number: number, root: string) {
     return new Response(Bun.file(file));
   });
 }
-if (env.DEMO_DOCS_DIR) files(port("DEMO_DOCS_PORT"), env.DEMO_DOCS_DIR);
+if (env.DEMO_DOCS_DIR) {
+  const built = await Bun.file(join(env.DEMO_DOCS_DIR, "config.json")).json();
+  files(port("DEMO_DOCS_PORT"), env.DEMO_DOCS_DIR, (pathname) => {
+    // The root redirect and the addresses of this computer, as nginx would serve them.
+    if (pathname === "/") return new Response(null, { status: 302, headers: { location: "/en" } });
+    if (pathname === "/config.json")
+      return Response.json({ ...built, docsUrl: env.DEMO_DOCS, issuer: `http://127.0.0.1:${env.DEMO_ID_PORT}`, appUrl: env.DEMO_PORTAL });
+  });
+}
 if (env.DEMO_SITE_DIR) files(port("DEMO_SITE_PORT"), env.DEMO_SITE_DIR);
 
 if (env.DEMO_MODE === "docker") {

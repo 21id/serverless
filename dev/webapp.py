@@ -9,14 +9,14 @@ from dataclasses import asdict
 from pathlib import Path
 
 UPGRADE = Path(__file__).resolve().parents[2]
-sys.path[:0] = [str(UPGRADE / "web-app"), str(UPGRADE / "auth-api")]
+sys.path[:0] = [str(Path(__file__).parent), str(UPGRADE / "web-app"), str(UPGRADE / "auth-api")]
 
 import uvicorn  # noqa: E402
 from app.application.claims import DEFAULT_CATALOG  # noqa: E402  auth-api's scope list
-from bson import ObjectId  # noqa: E402
 from fastapi import HTTPException  # noqa: E402
 from fastapi.responses import FileResponse  # noqa: E402
 from pymongo import MongoClient  # noqa: E402
+from seed import seed  # noqa: E402
 from web21 import developers, mini_apps, school  # noqa: E402
 from web21.main import app  # noqa: E402
 
@@ -80,26 +80,7 @@ def portal(path: str):
     return FileResponse(file)
 
 
-def seed():
-    with MongoClient(os.environ["MONGO_URI"]) as client:
-        users = client[os.environ["MONGO_DB"]].user
-        for number, nickname in enumerate(("student", "owner", "admin"), 1):
-            users.update_one(
-                {"_id": ObjectId(f"21de{number:020d}")},
-                {
-                    "$setOnInsert": {
-                        "nickname": nickname,
-                        "is_verified": True,
-                        "telegram_id": 900000000 + number,
-                        "campus": {"short_name": "Demo"},
-                        "wave_name": "DEMO_01",
-                        "language": "en",
-                    }
-                },
-                upsert=True,
-            )
-
-
 if __name__ == "__main__":
-    seed()
+    with MongoClient(os.environ["MONGO_URI"], tz_aware=True) as client:
+        seed(client[os.environ["MONGO_DB"]])
     uvicorn.run(app, host="127.0.0.1", port=int(os.environ["DEMO_PORTAL_PORT"]))
