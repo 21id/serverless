@@ -5,6 +5,7 @@ import { pathToFileURL } from "node:url";
 
 const [site, outDir, portal, docs] = process.argv.slice(2) as [string, string, string, string];
 process.env.VITE_APPS_URL = `${portal}/api/public/mini-apps`;
+process.env.VITE_CAMPUSES_URL = `${portal}/api/public/campuses`;
 // Vite is the site's own dependency, so its location is only known at run time.
 const { build } = await import(pathToFileURL(join(site, "node_modules/vite/dist/node/index.js")).href);
 await build({
