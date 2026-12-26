@@ -1,0 +1,61 @@
+import { join, resolve, sep } from "node:path";
+import { CliError } from "./context.ts";
+
+export const CONFIG_FILE = "21id.json";
+
+export interface Schedule {
+  cron: string;
+  path: string;
+}
+export interface ProjectConfig {
+  appId?: string;
+  slug: string;
+  public: string;
+  server?: string;
+  build?: string;
+  schedules?: Schedule[];
+  scopes?: string[];
+}
+export interface Project {
+  dir: string;
+  config: ProjectConfig;
+}
+
+export const SLUG = /^[a-z0-9]([a-z0-9-]{1,38}[a-z0-9])$/;
+
+const invalid = (message: string) => new CliError("invalid_config", `${CONFIG_FILE}: ${message}`);
+
+/** A path of the config, which must stay inside the project. */
+export function inside(dir: string, path: string): string {
+  const full = resolve(dir, path);
+  if (!full.startsWith(resolve(dir) + sep)) throw invalid(`"${path}" must be a path inside the project`);
+  return full;
+}
+
+export async function loadProject(dir: string): Promise<Project> {
+  const file = Bun.file(join(dir, CONFIG_FILE));
+  if (!(await file.exists()))
+    throw new CliError("no_project", `No ${CONFIG_FILE} in ${dir}`, "Run `21id init`, or change into your app's folder");
+  const config = (await file.json().catch(() => {
+    throw invalid("is not valid JSON");
+  })) as ProjectConfig;
+  if (typeof config.slug !== "string" || !SLUG.test(config.slug))
+    throw invalid(`"slug" must be 3-40 lowercase letters, digits or hyphens`);
+  if (typeof config.public !== "string") throw invalid(`"public" (the static folder) is required`);
+  inside(dir, config.public);
+  if (config.server) inside(dir, config.server);
+  if ((config.schedules?.length ?? 0) > 5) throw invalid("at most 5 schedules");
+  for (const schedule of config.schedules ?? [])
+    if (!schedule.cron || !schedule.path?.startsWith("/api/")) throw invalid(`every schedule needs "cron" and a "path" under /api/`);
+  if (config.schedules?.length && !config.server) throw invalid("schedules need a server");
+  return { dir: resolve(dir), config };
+}
+
+export const saveConfig = (dir: string, config: ProjectConfig) =>
+  Bun.write(join(dir, CONFIG_FILE), JSON.stringify(config, null, 2) + "\n");
+
+export function requireAppId(project: Project, override?: string): string {
+  const id = override ?? project.config.appId;
+  if (!id) throw new CliError("not_linked", "This project is not linked to a 21ID app", "Run `21id link`");
+  return id;
+}

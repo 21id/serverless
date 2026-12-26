@@ -1,0 +1,6 @@
+{
+  "slug": "hello",
+  "public": "public",
+  "server": "src/server.ts",
+  "scopes": ["school:read"]
+}

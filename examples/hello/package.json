@@ -1,0 +1,15 @@
+{
+  "name": "@21id/example-hello",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "21id dev",
+    "deploy": "21id deploy"
+  },
+  "dependencies": {
+    "@21id/app": "workspace:*"
+  },
+  "devDependencies": {
+    "21id-cli": "workspace:*"
+  }
+}
