@@ -22,4 +22,5 @@ process.on("message", (message: { id: number; method: string; params: Record<str
     process.send!({ id: message.id, error: { status: e.status, code: e.code, message: e.message } });
   }
 });
+process.send!({ ready: true });
 process.on("disconnect", () => process.exit(0));

@@ -29,9 +29,12 @@ function blank(sql: string): boolean {
   return sql.replace(/--[^\n]*|\/\*[\s\S]*?(\*\/|$)|[\s;]+/g, "") === "";
 }
 
+// A process that was just killed may still be releasing its lock; wait instead of failing.
+const BUSY = "PRAGMA busy_timeout=1000; ";
+
 export function openDatabase(path: string): DatabaseSync {
   const db = new DatabaseSync(path, { allowExtension: false });
-  db.exec("PRAGMA journal_mode=WAL; PRAGMA trusted_schema=OFF");
+  db.exec(BUSY + "PRAGMA journal_mode=WAL; PRAGMA trusted_schema=OFF");
   const { page_size } = db.prepare("PRAGMA page_size").get() as { page_size: number };
   db.exec(`PRAGMA max_page_count=${Math.floor(LIMITS.dbBytes / page_size)}`);
   return db;
@@ -149,7 +152,8 @@ function kvKey(key: unknown): string {
 export function openKv(path: string): DatabaseSync {
   const db = new DatabaseSync(path, { allowExtension: false });
   db.exec(
-    "PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT NOT NULL, size INTEGER NOT NULL, expires INTEGER) WITHOUT ROWID",
+    BUSY +
+      "PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT NOT NULL, size INTEGER NOT NULL, expires INTEGER) WITHOUT ROWID",
   );
   return db;
 }

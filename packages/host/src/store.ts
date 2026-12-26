@@ -5,6 +5,8 @@ import { RpcError } from "./errors.ts";
 export { RpcError } from "./errors.ts";
 export { LIMITS } from "./sql.ts";
 
+// Only a guard against a process that never starts.
+const START_TIMEOUT_MS = 30_000;
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
 export function appDir(dataDir: string, appId: string): string {
@@ -19,7 +21,8 @@ interface Pending {
 
 interface Worker {
   process: Bun.Subprocess;
-  queue: Promise<unknown>;
+  /** Settles when the process listens; the query timer starts only then. */
+  ready: Promise<void>;
   pending: Map<number, Pending>;
   idle?: ReturnType<typeof setTimeout>;
 }
@@ -27,11 +30,16 @@ interface Worker {
 interface StoreOptions {
   timeoutMs?: number;
   maxRssBytes?: number;
+  /** The database process to run; tests replace it. */
+  script?: string;
 }
 
 /** Per-app SQLite and KV, each app served by its own killable process. */
 export class AppStore {
   #workers = new Map<string, Worker>();
+  #queues = new Map<string, Promise<unknown>>();
+  /** Killed processes that have not exited yet and may still hold SQLite locks. */
+  #exiting = new Map<string, Promise<unknown>>();
   #next = 0;
   constructor(
     private dataDir: string,
@@ -39,9 +47,9 @@ export class AppStore {
   ) {}
 
   call(appId: string, method: string, params: Record<string, unknown>): Promise<unknown> {
-    const worker = this.#worker(appId);
-    const result = worker.queue.then(() => this.#send(appId, method, params));
-    worker.queue = result.catch(() => {});
+    appDir(this.dataDir, appId);
+    const result = (this.#queues.get(appId) ?? Promise.resolve()).then(() => this.#send(appId, method, params));
+    this.#queues.set(appId, result.catch(() => {}));
     return result;
   }
 
@@ -51,31 +59,44 @@ export class AppStore {
     const dir = appDir(this.dataDir, appId);
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     const pending = new Map<number, Pending>();
-    const child = Bun.spawn([process.execPath, "--smol", join(import.meta.dir, "sql-process.ts"), dir], {
+    const ready = Promise.withResolvers<void>();
+    const script = this.options.script ?? join(import.meta.dir, "sql-process.ts");
+    const child = Bun.spawn([process.execPath, "--smol", script, dir], {
       env: {},
       stdio: ["ignore", "inherit", "inherit"],
       serialization: "advanced",
-      ipc: (message: { id: number; result?: unknown; error?: { status: number; code: string; message: string } }) => {
+      ipc: (message: { ready?: true; id: number; result?: unknown; error?: { status: number; code: string; message: string } }) => {
+        if (message.ready) return ready.resolve();
         const waiting = pending.get(message.id);
         pending.delete(message.id);
         if (message.error) waiting?.reject(new RpcError(message.error.status, message.error.code, message.error.message));
         else waiting?.resolve(message.result);
       },
       onExit: () => {
-        for (const waiting of pending.values()) waiting.reject(new RpcError(500, "db_crashed", "The database process stopped"));
+        const stopped = new RpcError(500, "db_crashed", "The database process stopped");
+        ready.reject(stopped);
+        for (const waiting of pending.values()) waiting.reject(stopped);
         pending.clear();
         if (this.#workers.get(appId)?.process === child) this.#workers.delete(appId);
       },
     });
-    worker = { process: child, queue: Promise.resolve(), pending };
+    ready.promise.catch(() => {});
+    worker = { process: child, ready: ready.promise, pending };
     this.#workers.set(appId, worker);
     return worker;
   }
 
-  #send(appId: string, method: string, params: Record<string, unknown>): Promise<unknown> {
-    // A killed worker is replaced for calls that were queued behind the one that killed it.
+  async #send(appId: string, method: string, params: Record<string, unknown>): Promise<unknown> {
+    // The previous process must be gone before the next one opens the files.
+    await this.#exiting.get(appId);
     const worker = this.#worker(appId);
     clearTimeout(worker.idle);
+    const stuck = setTimeout(() => this.#kill(appId, worker), START_TIMEOUT_MS);
+    try {
+      await worker.ready;
+    } finally {
+      clearTimeout(stuck);
+    }
     const id = ++this.#next;
     const { promise, resolve, reject } = Promise.withResolvers<unknown>();
     const kill = (error: RpcError) => {
@@ -94,8 +115,6 @@ export class AppStore {
           }, 20)
         : undefined;
     const done = () => {
-      clearTimeout(timer);
-      clearInterval(watch);
       clearTimeout(worker.idle);
       worker.idle = setTimeout(() => this.#kill(appId, worker), 60_000);
       worker.idle.unref?.();
@@ -112,6 +131,10 @@ export class AppStore {
     clearTimeout(worker.idle);
     if (this.#workers.get(appId) === worker) this.#workers.delete(appId);
     worker.process.kill("SIGKILL");
+    const exited: Promise<unknown> = worker.process.exited.then(() => {
+      if (this.#exiting.get(appId) === exited) this.#exiting.delete(appId);
+    });
+    this.#exiting.set(appId, exited);
   }
 
   sizes(appId: string): { db_bytes: number; kv_bytes: number } {

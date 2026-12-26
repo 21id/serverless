@@ -1,4 +1,6 @@
 import { afterAll, describe, expect, test } from "bun:test";
+import { join } from "node:path";
+import { DatabaseSync } from "node:sqlite";
 import { AppStore } from "../src/store.ts";
 import { APP_A, APP_B, tempDir } from "./helpers.ts";
 
@@ -96,4 +98,26 @@ test("KV lists, expires and has a quota", async () => {
   const value = "x".repeat(1024 * 1000);
   for (let i = 0; i < 10; i++) await store.call(APP_A, "kv.set", { key: `big${i}`, value });
   await expect(store.call(APP_A, "kv.set", { key: "big10", value })).rejects.toMatchObject({ code: "quota_exceeded" });
+});
+
+// Both reproduce what a slow server does: a process that is not up yet, and a lock not yet released.
+test("process start-up is not counted in the query timeout", async () => {
+  const slow = new AppStore(dir.path, { timeoutMs: 300, script: join(import.meta.dir, "slow-process.ts") });
+  try {
+    expect(await slow.call(APP_A, "db.query", { sql: "SELECT 1 AS ok" })).toMatchObject({ rows: [{ ok: 1 }] });
+  } finally {
+    slow.close();
+  }
+});
+
+test("a lock that is still being released is waited for", async () => {
+  await store.call(APP_A, "kv.set", { key: "lock", value: 1 });
+  const holder = new DatabaseSync(join(dir.path, APP_A, "kv.sqlite"));
+  holder.exec("BEGIN IMMEDIATE");
+  const write = store.call(APP_A, "kv.set", { key: "lock", value: 2 });
+  await Bun.sleep(200);
+  holder.exec("COMMIT");
+  holder.close();
+  await write;
+  expect(await store.call(APP_A, "kv.get", { key: "lock" })).toEqual({ value: 2 });
 });
