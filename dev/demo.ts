@@ -16,7 +16,7 @@ const PYTHON = join(UPGRADE, "web-app/.venv/bin/python");
 const BOT_PYTHON = join(UPGRADE, "bot/.venv/bin/python");
 const DOCS = join(UPGRADE, "docs/build/client");
 
-interface State {
+export interface State {
   run: string;
   mode: "docker" | "process";
   ports: Record<"portal" | "apps" | "runner" | "id" | "docs" | "site", number>;
@@ -75,7 +75,7 @@ const urls = (state: State) => ({
 /** Only what each part needs: nothing of the caller's environment or .env files. */
 const base = () => ({ PATH: process.env.PATH!, HOME: process.env.HOME! });
 
-function hostEnv(state: State, from: string) {
+export function hostEnv(state: State, from: string) {
   return {
     NODE_ENV: "development",
     SECRETS_KEY: state.secrets.key,
@@ -90,15 +90,8 @@ function hostEnv(state: State, from: string) {
   };
 }
 
-async function launch(state: State) {
-  const background = (name: string, command: string, args: string[], env: Record<string, string>) => {
-    const log = openSync(join(DIR, `${name}.log`), "a");
-    const child = spawn(command, args, { cwd: DIR, env: { ...base(), ...env }, detached: true, stdio: ["ignore", log, log] });
-    child.unref();
-    state.pids.push(child.pid!);
-    save(state);
-  };
-  background("web", PYTHON, [join(import.meta.dir, "webapp.py")], {
+export function webEnv(state: State) {
+  return {
     DEMO_PORTAL_PORT: String(state.ports.portal),
     DEMO_APPS_PORT: String(state.ports.apps),
     MONGO_URI: state.mongo,
@@ -121,8 +114,21 @@ async function launch(state: State) {
     MINI_HOSTING_DOMAIN: "localhost",
     MINI_HOST_URL: urls(state).deploy,
     MINI_PUBLIC_ORIGIN: urls(state).site,
+    // The docs studio calls /api/v1 from the browser; web-app allows exactly this origin.
+    DOCS_ORIGIN: urls(state).docs,
     PYTHONDONTWRITEBYTECODE: "1",
-  });
+  };
+}
+
+async function launch(state: State) {
+  const background = (name: string, command: string, args: string[], env: Record<string, string>) => {
+    const log = openSync(join(DIR, `${name}.log`), "a");
+    const child = spawn(command, args, { cwd: DIR, env: { ...base(), ...env }, detached: true, stdio: ["ignore", log, log] });
+    child.unref();
+    state.pids.push(child.pid!);
+    save(state);
+  };
+  background("web", PYTHON, [join(import.meta.dir, "webapp.py")], webEnv(state));
   await until("Web app", async () => (await fetch(`${urls(state).portal}/api/config`)).ok);
   background("bot", BOT_PYTHON, [join(import.meta.dir, "bot.py")], {
     MONGO_URI: state.mongo,
@@ -151,6 +157,21 @@ async function launch(state: State) {
     }),
   });
   await until("Fake 21ID", async () => (await fetch(urls(state).id)).status === 404);
+}
+
+const containerArgs = (state: State, part: string, args: string[]) => [
+  "run", "-d", "--name", `21demo-${state.run}-${part}`, "--label", `${LABEL}=${state.run}`, ...args,
+];
+
+function startHost(state: State) {
+  const env = Object.entries(hostEnv(state, "host.docker.internal")).flatMap(([k, v]) => ["-e", `${k}=${v}`]);
+  docker(...containerArgs(state, "host", [
+    "-p", `127.0.0.1:${state.ports.apps}:8080`,
+    "-v", `${SERVERLESS}:/app:ro`,
+    "-v", `21demo-${state.run}-data:/data`,
+    ...env,
+    IMAGE, "bun", "--no-install", "/app/dev/host.ts",
+  ]));
 }
 
 /** `ask` knows an app name only once the host has loaded the list from web-app. */
@@ -310,7 +331,7 @@ async function start() {
   };
   save(state);
   const name = (part: string) => `21demo-${state.run}-${part}`;
-  const container = (part: string, args: string[]) => docker("run", "-d", "--name", name(part), "--label", `${LABEL}=${state.run}`, ...args);
+  const container = (part: string, args: string[]) => docker(...containerArgs(state, part, args));
   const published = (part: string, port: number) => docker("port", name(part), String(port)).split("\n")[0]!;
 
   // Data in memory: nothing is left on disk, and `restart` keeps these running.
@@ -332,15 +353,8 @@ async function start() {
   await launch(state);
 
   if (state.mode === "docker") {
-    docker("volume", "create", "--label", `${LABEL}=${state.run}`, name("data"));
-    const env = Object.entries(hostEnv(state, "host.docker.internal")).flatMap(([k, v]) => ["-e", `${k}=${v}`]);
-    container("host", [
-      "-p", `127.0.0.1:${state.ports.apps}:8080`,
-      "-v", `${SERVERLESS}:/app:ro`,
-      "-v", `${name("data")}:/data`,
-      ...env,
-      IMAGE, "bun", "--no-install", "/app/dev/host.ts",
-    ]);
+    docker("volume", "create", "--label", `${LABEL}=${state.run}`, `21demo-${state.run}-data`);
+    startHost(state);
   }
   await hostUp(state);
 
@@ -408,11 +422,12 @@ async function restart() {
   const state = load();
   if (!state?.ready) throw new Error("Start the demo first");
   const hosted = state.mode === "docker";
-  if (hosted) docker("stop", `21demo-${state.run}-host`);
+  // A new container, so changed settings apply; its data stays in the volume.
+  if (hosted) docker("rm", "-f", `21demo-${state.run}-host`);
   await halt(state);
   removeApps(state);
   await launch(state);
-  if (hosted) docker("start", `21demo-${state.run}-host`);
+  if (hosted) startHost(state);
   await hostUp(state, "hello.localhost");
   report(state);
 }
@@ -430,15 +445,17 @@ async function stop() {
   console.log("The demo is stopped and removed.");
 }
 
-const command = { start, restart, stop }[process.argv[2] ?? "start"];
-if (!command) {
-  console.error("Use: bun dev/demo.ts start | restart | stop");
-  process.exit(2);
-}
-try {
-  await command();
-} catch (error) {
-  console.error((error as Error).message);
-  if (command === start && load() && !load()!.ready) console.error("Run `bun dev/demo.ts stop` to remove what was started.");
-  process.exit(1);
+if (import.meta.main) {
+  const command = { start, restart, stop }[process.argv[2] ?? "start"];
+  if (!command) {
+    console.error("Use: bun dev/demo.ts start | restart | stop");
+    process.exit(2);
+  }
+  try {
+    await command();
+  } catch (error) {
+    console.error((error as Error).message);
+    if (command === start && load() && !load()!.ready) console.error("Run `bun dev/demo.ts stop` to remove what was started.");
+    process.exit(1);
+  }
 }

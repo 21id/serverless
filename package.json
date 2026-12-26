@@ -4,7 +4,7 @@
   "type": "module",
   "workspaces": ["packages/*", "examples/*"],
   "scripts": {
-    "test": "bun test packages examples",
+    "test": "bun test packages examples dev",
     "typecheck": "tsc -p tsconfig.json"
   },
   "devDependencies": {
