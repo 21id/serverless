@@ -26,12 +26,6 @@ from redis.asyncio import Redis  # noqa: E402
 async def stand_in(container):
     db = container.mongo.db
     while True:
-        # WORKAROUND for a bot defect: broadcasts.py marks a message `sent` without
-        # unsetting `sending`, so web-app's unique index refuses every later send.
-        # Remove once the bot unsets it.
-        await db.broadcasts.update_many(
-            {"status": "sent", "sending": True}, {"$unset": {"sending": ""}}
-        )
         await db.web_delivery_outbox.update_many(
             {"status": "pending"}, {"$set": {"status": "done"}}
         )
