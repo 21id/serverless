@@ -2,6 +2,7 @@ import { afterAll, beforeAll, expect, test } from "bun:test";
 import { mkdirSync } from "node:fs";
 import { join } from "node:path";
 import { startHost, type HostedApp, type Runner } from "../src/index.ts";
+import { previewToken } from "../src/preview.ts";
 import { APP_A, APP_B, bundle, raw, tempDir } from "./helpers.ts";
 
 const BOOT = join(import.meta.dir, "../../runner/src/boot.js");
@@ -12,6 +13,8 @@ const hosted: HostedApp[] = ids.map((id, i) => ({
   slug: `app${i}`,
   status: "approved",
   hidden: false,
+  listed: true,
+  owner: `owner${i}`,
   domains: i === 0 ? ["custom.example", "app1.21app.uz", "deploy.21app.uz"] : [],
 }));
 
@@ -28,7 +31,7 @@ export default {
     if (url.pathname === "/api/env") return Response.json(process.env);
     if (url.pathname === "/api/slow") { await Bun.sleep(Number(url.searchParams.get("ms"))); return new Response("done"); }
     if (url.pathname === "/api/huge") return new Response("x".repeat(6 * 1024 * 1024));
-    if (url.pathname === "/api/cookie") return new Response("", { headers: [["set-cookie", "a=1; Domain=21app.uz"], ["set-cookie", "b=2; Path=/"]] });
+    if (url.pathname === "/api/cookie") return new Response("", { headers: [["set-cookie", "a=1; Domain=21app.uz"], ["set-cookie", "b=2; Path=/"], ["set-cookie", "__Host-c=3; Path=/; Secure"], ["set-cookie", "__Host-21id-preview=x; Path=/; Secure"]] });
     if (url.pathname === "/api/job") { console.log("job \\x1b[2J ran", request.headers.get("x-21id-schedule")); await rpc("kv.set", { key: "ran", value: (await rpc("kv.get", { key: "ran" })).result.value + 1 }); await Bun.sleep(400); return new Response("ok"); }
     return new Response("v1");
   },
@@ -75,6 +78,8 @@ beforeAll(async () => {
     internalToken: "internal-token",
     runner,
     requestsPerMinute: 1000,
+    deploysPerMinute: 1000,
+    minFreeBytes: 0,
     now: () => clock,
     listen: { public: 0, internal: 0, proxy: 0, hostname: "127.0.0.1" },
     webApp: {
@@ -160,9 +165,12 @@ test("static files are chosen by Host; our names beat custom domains", async () 
   expect((await fetch(`${host.publicUrl}/internal/refresh`, { method: "POST" })).status).toBe(401);
 });
 
-test("the proxy config lists only custom domains", async () => {
-  const config = (await (await fetch(`${host.publicUrl}/internal/traefik`)).json()) as any;
-  expect(config.tcp.routers["21id-custom-domains"].rule).toBe("HostSNI(`custom.example`)");
+test("custom domains are listed only with the internal token", async () => {
+  const domains = (token: string) => fetch(`${host.publicUrl}/internal/domains`, { headers: { authorization: `Bearer ${token}` } });
+  expect((await domains("")).status).toBe(401);
+  expect((await domains("runtime-token")).status).toBe(401);
+  expect(await (await domains("internal-token")).json()).toEqual({ items: ["custom.example"] });
+  expect((await fetch(`${host.publicUrl}/internal/traefik`)).status).toBe(404);
 });
 
 test("spoofed forwarding and platform headers never reach the app", async () => {
@@ -194,7 +202,9 @@ test("request smuggling is not passed on", async () => {
 test("size, time, and cookie limits on the app API", async () => {
   expect((await api(0, "/api/echo", { method: "POST", body: "x".repeat(1024 * 1024 + 1) })).status).toBe(413);
   expect((await api(0, "/api/huge")).status).toBe(502);
-  expect((await api(0, "/api/cookie")).headers.getSetCookie()).toEqual(["b=2; Path=/"]);
+  expect((await api(0, "/api/cookie")).headers.getSetCookie()).toEqual(["__Host-c=3; Path=/; Secure"]);
+  const echo = await api(0, "/api/echo", { method: "POST", headers: { cookie: "planted=1; __Host-c=3; __Host-21id-preview=t" } });
+  expect(((await echo.json()) as any).headers.cookie).toBe("__Host-c=3");
 });
 
 test("a container reaches only its own app, with only its own token", async () => {
@@ -403,4 +413,106 @@ test("only the docs studio's pages may read the deploy API from a browser", asyn
     expect(other.ok).toBe(false);
     expect(other.headers.get("access-control-allow-origin")).toBeNull();
   }
+});
+
+test("an unlisted app is served only to holders of its preview token, and runs no schedules", async () => {
+  const app = hosted[2]!;
+  await deploy(app.id, bundle(app.id, SERVER, { schedules: [{ cron: "*/1 * * * *", path: "/api/job" }] }));
+  app.listed = false;
+  await host.refresh();
+  await host.sweep();
+  const before = starts.length;
+  clock += 60_000;
+  await host.tick(new Date(clock));
+  expect(starts.length).toBe(before);
+
+  for (const path of ["/", "/api/x"]) expect((await api(2, path)).status).toBe(404);
+  const expires = Math.floor(clock / 1000) + 3600;
+  for (const bad of [previewToken("runtime-token", APP_B, expires), previewToken("other", app.id, expires), previewToken("runtime-token", app.id, expires - 7200)]) {
+    expect((await api(2, `/?21id_preview=${bad}`)).status).toBe(404);
+    expect((await api(2, "/", { headers: { cookie: `__Host-21id-preview=${bad}` } })).status).toBe(404);
+  }
+  const token = previewToken("runtime-token", app.id, expires);
+  const entry = await api(2, `/?21id_preview=${token}&x=1`);
+  expect([entry.status, entry.headers.get("location")]).toEqual([302, "/?x=1"]);
+  const cookie = entry.headers.getSetCookie()[0]!;
+  expect(cookie).toStartWith(`__Host-21id-preview=${token}; Path=/; Secure; HttpOnly; SameSite=None; Partitioned`);
+  expect((await api(2, "/", { headers: { cookie: `__Host-21id-preview=${token}` } })).status).toBe(200);
+  app.listed = true;
+  await host.refresh();
+});
+
+test("only the trusted proxy may visit apps; others reach token routes alone", async () => {
+  let peers = ["10.9.9.9"];
+  const guarded = await startHost({
+    dataDir: join(dir.path, "data"),
+    secretKey: Buffer.alloc(32, 7),
+    runtimeToken: "runtime-token",
+    internalToken: "internal-token",
+    runner: { start: async () => Promise.reject(new Error("unused")), stop: async () => {}, list: async () => [] },
+    listen: { public: 0, internal: 0, proxy: 0, hostname: "127.0.0.1" },
+    webApp: { url: "http://web.test", fetch: () => Response.json({ items: hosted }) },
+    edgePeers: async () => peers,
+  });
+  const ask = async (path: string, name = "app1.21app.uz", token = "") =>
+    (await fetch(guarded.publicUrl + path, { headers: { host: name, authorization: `Bearer ${token}`, "x-forwarded-for": "1.2.3.4" } })).status;
+  expect(await ask("/")).toBe(404);
+  expect(await ask("/internal/ask?domain=app1.21app.uz")).toBe(404);
+  expect(await ask(`/v1/apps/${APP_B}/logs`, "deploy.21app.uz", "owner-" + APP_B)).toBe(404);
+  expect(await ask("/internal/domains", "21id-host", "internal-token")).toBe(200);
+  peers = ["127.0.0.1"];
+  expect(await ask("/internal/ask?domain=app1.21app.uz")).toBe(200);
+  await guarded.stop();
+});
+
+test("a container's calls are capped in number, size and rate", async () => {
+  await deploy(APP_B, bundle(APP_B, SERVER));
+  await api(1, "/api/x");
+  const post = (path: string, body: string) =>
+    fetch(host.internalUrl + path, { method: "POST", headers: { authorization: `Bearer ${tokens.get(APP_B)}` }, body });
+  expect((await post("/rpc", JSON.stringify({ method: "kv.get", params: { key: "k".repeat(3 * 1024 * 1024) } }))).status).toBe(413);
+
+  // Eight calls hold their bodies open; the ninth is refused before its body is read.
+  const release: (() => void)[] = [];
+  const open = Array.from({ length: 8 }, () => {
+    const body = new ReadableStream<Uint8Array>({ start: (c) => void (release.push(() => (c.enqueue(new TextEncoder().encode("{}")), c.close())), c.enqueue(new TextEncoder().encode(" "))) });
+    return fetch(host.internalUrl + "/rpc", { method: "POST", headers: { authorization: `Bearer ${tokens.get(APP_B)}` }, body });
+  });
+  await Bun.sleep(200);
+  expect((await post("/rpc", "{}")).status).toBe(429);
+  release.forEach((end) => end());
+  expect((await Promise.all(open)).map((r) => r.status)).toEqual(Array(8).fill(400));
+
+  const entries = Array.from({ length: 100 }, (_, i) => ({ message: `flood ${i}` }));
+  for (let i = 0; i < 8; i++) await post("/log", JSON.stringify({ entries }));
+  const logs = (await (await manage(APP_B, "logs")).json()) as { items: { message: string }[] };
+  expect(logs.items.filter((e) => e.message.startsWith("flood")).length).toBe(600);
+
+  let status = 0;
+  for (let i = 0; i < 1300 && status !== 429; i++) status = (await post("/log", "{}")).status;
+  expect(status).toBe(429);
+  clock += 60_000;
+  expect((await post("/log", "{}")).status).toBe(204);
+});
+
+test("deploys are limited by owner quota, free disk and one at a time", async () => {
+  const options = {
+    dataDir: join(dir.path, "quota"),
+    secretKey: Buffer.alloc(32, 7),
+    runtimeToken: "runtime-token",
+    runner,
+    listen: { public: 0, internal: 0, proxy: 0, hostname: "127.0.0.1" },
+    webApp: {
+      url: "http://web.test",
+      fetch: (r: Request) => Response.json(r.url.endsWith("/apps") ? { items: hosted } : { allowed: true, user_id: "u" }),
+    },
+  };
+  const publish = async (url: string) =>
+    (await fetch(`${url}/v1/apps/${APP_A}/deployments`, { method: "POST", headers: { host: "deploy.21app.uz", authorization: "Bearer t" }, body: bundle(APP_A) as BodyInit })).status;
+  const full = await startHost({ ...options, ownerBytes: 10, minFreeBytes: 0 });
+  expect([await publish(full.publicUrl), await publish(full.publicUrl)]).toEqual([201, 413]);
+  await full.stop();
+  const lowDisk = await startHost({ ...options, minFreeBytes: Number.MAX_SAFE_INTEGER, deploysPerMinute: 1 });
+  expect([await publish(lowDisk.publicUrl), await publish(lowDisk.publicUrl)]).toEqual([507, 429]);
+  await lowDisk.stop();
 });

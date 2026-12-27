@@ -24,7 +24,7 @@ async function fakeWebApp() {
   const fetch = async (request: Request): Promise<Response> => {
     const path = new URL(request.url).pathname.replace("/api/internal/mini", "");
     const input = request.method === "POST" ? ((await request.json()) as any) : {};
-    if (path === "/apps") return Response.json({ items: [{ id: APP, slug: "my-first", status: "approved", hidden: false, domains: [] }] });
+    if (path === "/apps") return Response.json({ items: [{ id: APP, slug: "my-first", status: "approved", hidden: false, listed: true, owner: "owner", domains: [] }] });
     if (path === "/authorize") return Response.json({ allowed: input.access_token === "at1" && input.app_id === APP, user_id: "owner" });
     if (path === "/session") {
       await verifyLaunch(input.launch_data, { appId: input.app_id, keys: [jwk] });

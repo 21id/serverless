@@ -195,7 +195,7 @@ export async function build(context: Context, project: Project, options: { updat
 }
 
 /** Not part of a project: hidden files (secrets live in .env), installs, builds, raw material and keys. */
-const NOT_SOURCE = /(^|\/)(\.|(node_modules|dist|temp-[^/]*)(\/|$))|\.(pem|key)$/;
+const NOT_SOURCE = /(^|\/)(\.|(node_modules|dist|temp-[^/]*)(\/|$))|\.(pem|key|p12|pfx|sqlite3?|db)$|(^|\/)(credentials|secrets|service[-_]account)[^/]*\.json$/i;
 
 /**
  * The project as `source/**` archive entries, so it can be read and edited later.

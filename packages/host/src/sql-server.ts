@@ -1,0 +1,37 @@
+// The databases of all apps, run apart from the host: no secrets, no network, its own
+// memory and CPU limits. The host talks to it over a unix socket.
+import { rmSync } from "node:fs";
+import { errorResponse, RpcError } from "./errors.ts";
+import { readJsonBody } from "./http.ts";
+import { AppStore } from "./store.ts";
+
+export function serveStore(socket: string, store: AppStore) {
+  rmSync(socket, { force: true });
+  return Bun.serve({
+    unix: socket,
+    maxRequestBodySize: 4 * 1024 * 1024,
+    async fetch(request) {
+      try {
+        const { appId, method, params } = await readJsonBody(request, 4 * 1024 * 1024);
+        if (typeof appId !== "string") throw new RpcError(400, "invalid_app", "Invalid application id");
+        if (new URL(request.url).pathname === "/sizes") return Response.json(await store.sizes(appId));
+        return Response.json({ result: await store.call(appId, String(method), params as Record<string, unknown>) });
+      } catch (error) {
+        return errorResponse(error);
+      }
+    },
+  });
+}
+
+if (import.meta.main) {
+  const store = new AppStore(process.env.DB_DIR || "/db");
+  const server = serveStore(process.env.SQL_SOCKET || "/run/21id/sql.sock", store);
+  console.log("21id databases ready");
+  for (const signal of ["SIGINT", "SIGTERM"] as const) {
+    process.on(signal, () => {
+      server.stop(true);
+      store.close();
+      process.exit(0);
+    });
+  }
+}

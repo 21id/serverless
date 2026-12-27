@@ -10,6 +10,10 @@ export interface HostedApp {
   slug: string;
   status: "draft" | "pending" | "approved" | "rejected" | "suspended";
   hidden: boolean;
+  /** Approved and visible: anyone may open it. Otherwise only insiders, by a preview token. */
+  listed: boolean;
+  /** Opaque id of the owner, for per-owner limits. */
+  owner: string;
   domains: string[];
 }
 

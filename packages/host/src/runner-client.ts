@@ -8,6 +8,7 @@ export function runnerClient(url: string, token: string): Runner {
       headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
       body: body === undefined ? undefined : JSON.stringify(body),
       signal: AbortSignal.timeout(30_000),
+      redirect: "error",
       proxy: "",
     });
     if (!response.ok) throw new RpcError(502, "runner_failed", `Runner answered ${response.status}`);

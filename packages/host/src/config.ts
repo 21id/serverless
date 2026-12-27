@@ -54,7 +54,12 @@ export async function hostConfig(env: Env, resolve = async (host: string) => (aw
       throw new Error("RUNNER_URL must point to a private address; the runner must never be public");
     }
   }
+  const sqlSocket = env.SQL_SOCKET || undefined;
+  // In production the databases run in their own container, away from the secrets held here.
+  if (production && !sqlSocket) throw new Error("SQL_SOCKET is required: run the sql service (see deploy/compose.yaml)");
   return {
+    sqlSocket,
+    edgeProxy: env.EDGE_PROXY || (production ? "21id-caddy" : undefined),
     dataDir: env.DATA_DIR || "/data",
     secretKey,
     runtimeToken,

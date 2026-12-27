@@ -1,4 +1,11 @@
+import { timingSafeEqual } from "node:crypto";
 import { RpcError } from "./errors.ts";
+
+export function sameSecret(given: string, expected: string): boolean {
+  const a = Buffer.from(given);
+  const b = Buffer.from(expected);
+  return a.length === b.length && timingSafeEqual(a, b);
+}
 
 /** Read a body fully, refusing it as soon as it passes `limit`. */
 export async function readLimited(message: Request | Response, limit: number): Promise<Uint8Array<ArrayBuffer>> {

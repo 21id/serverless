@@ -78,7 +78,7 @@ describe("limits", () => {
 
   test("database quota", async () => {
     await query("CREATE TABLE big (b)", [], APP_B);
-    await expect(query("INSERT INTO big VALUES (zeroblob(60000000))", [], APP_B)).rejects.toMatchObject({ code: "quota_exceeded" });
+    await expect(query("WITH RECURSIVE c(x) AS (SELECT 1 UNION ALL SELECT x+1 FROM c LIMIT 10) INSERT INTO big SELECT zeroblob(6000000) FROM c", [], APP_B)).rejects.toMatchObject({ code: "quota_exceeded" });
   });
 });
 

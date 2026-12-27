@@ -199,6 +199,19 @@ export class Releases {
     return list;
   }
 
+  /** Bytes of the kept versions. */
+  diskBytes(appId: string): number {
+    let total = 0;
+    try {
+      for (const entry of readdirSync(this.#path(appId, "versions"), { recursive: true, withFileTypes: true })) {
+        if (entry.isFile()) total += statSync(join(entry.parentPath, entry.name)).size;
+      }
+    } catch (error) {
+      if ((error as { code?: string }).code !== "ENOENT") throw error;
+    }
+    return total;
+  }
+
   // Secrets: AES-256-GCM, bound to the app and the name.
 
   #stored(appId: string) {

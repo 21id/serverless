@@ -26,14 +26,38 @@ The package configures Docker itself. Check that `/etc/docker/daemon.json` conta
 ```bash
 sudo systemctl reload docker
 docker run --rm --runtime=runsc hello-world
-docker run --rm --runtime=runsc alpine dmesg | head -3   # must mention gVisor
+docker run --rm --runtime=runsc --cap-add SYSLOG alpine dmesg | head -3   # must mention gVisor
 ```
 
-The runner refuses to start in production if `runsc` is not registered or `RUNTIME` is anything else.
+The runner refuses to start in production if Docker is older than 28, `runsc` is not registered,
+uses `--network=host`, or a probe container does not run under gVisor. **No gVisor, no launch**:
+the development runtime (`runc`) shares the server's kernel and switches the production checks off.
 
-## 3. DNS
+### Check the whole stack under gVisor before opening it to anyone
+
+gVisor with this stack is not covered by CI. On the server (or a copy of it), from the repository:
+
+```bash
+INTEGRATION=1 RUNTIME=runsc bun test packages/runner/test/docker.integration.test.ts
+```
+
+It deploys two apps into real containers and requires: gVisor's kernel inside, no direct or
+metadata access, no reach to the neighbour, the gateway or the host's public listener, a
+non-root read-only container, and working RPC and logs. Then, with five apps running, check
+`docker stats --no-stream` (each app under 128 MB) and the time of a first request (under 15 s).
+
+## 3. DNS and the shared site
 
 `A`/`AAAA` records for `21app.uz` and `*.21app.uz` pointing to the server.
+
+Before opening to students, submit `21app.uz` to the
+[Public Suffix List](https://publicsuffix.org/submit/) (the private section; takes weeks). Until
+it is listed, page script of one app can set cookies for all of `21app.uz`. The host already
+passes only `__Host-` cookies to and from app servers, which a neighbour cannot plant, but it
+cannot stop one app from filling a visitor's browser with cookies that make every app fail with
+"header too large". Listing also gives each app its own certificate limit at Let's Encrypt; until
+then only 50 new names a week get HTTPS. A wildcard certificate through DNS-01 removes that limit
+and needs a Caddy build with your DNS provider's plugin.
 
 ## 4. Start
 
@@ -55,17 +79,16 @@ The runner holds the Docker socket, which is root on the server: publish no port
 Add [`traefik-21app.yml`](traefik-21app.yml) as a dynamic configuration file. Only `*.21app.uz` is
 passed to Caddy; every existing route, including `21id.uz`, is untouched.
 
-Custom domains: the host lists the verified ones as explicit `HostSNI` routes at
-`/internal/traefik`. Add this HTTP provider to Traefik's static configuration and restart Traefik:
+Custom domains: do not give Traefik an HTTP provider pointing at the host, which could then
+define any route, `21id.uz` included. The `domains` service writes a file with TCP passthrough
+routes only and refuses `21id.uz`, `21app.uz` and `PROTECTED_ZONES`:
 
-```yaml
-providers:
-  http:
-    endpoint: http://21id-host:8080/internal/traefik
-    pollInterval: 30s
+```bash
+docker compose --profile domains up -d
 ```
 
-Traefik must share a network with `21id-host` and `21id-caddy` (`PROXY_NETWORK`).
+`TRAEFIK_DYNAMIC_DIR` (default `/etc/dokploy/traefik/dynamic`) is where Traefik's file provider
+reads. Traefik must share a network with `21id-caddy` (`PROXY_NETWORK`).
 
 ## Memory budget (3.7 GB)
 
@@ -73,18 +96,21 @@ Traefik must share a network with `21id-host` and `21id-caddy` (`PROXY_NETWORK`)
 |---|---|
 | 5 app containers, 128 MB each | 640 MB |
 | gVisor sandboxes, about 30 MB each (estimate) | 150 MB |
-| host, including database processes and the egress proxy | 768 MB |
+| host, including the egress proxy | 640 MB |
+| sql (app databases) | 512 MB |
 | runner | 128 MB |
 | Caddy | 128 MB |
-| **This stack, worst case** | **about 1.8 GB** |
+| **This stack, worst case** | **about 2.2 GB** |
 
-About 1.9 GB remains for the system, Dokploy, Traefik, web-app, auth-api, Mongo and Redis. Run
-`free -m` and `docker stats --no-stream` before the first deploy; if less than 1.8 GB is available,
-set `MAX_RUNNING=3` for the host and add swap.
+About 1.5 GB remains for the system, Dokploy, Traefik, web-app, auth-api, Mongo and Redis. Run
+`free -m` and `docker stats --no-stream` before the first deploy; if less than 2.2 GB is available,
+set `MAX_RUNNING=3` for the host and add swap. A separate server avoids sharing with identity.
 
 ## Backups
 
-`/data` (volume `21id-serverless_data`) holds every app's SQLite, KV, versions, secrets and logs.
+Volume `21id-serverless_data` holds every app's versions, secrets and logs, and
+`21id-serverless_db` its SQLite and KV. Back up both: the commands below show `data`; add `db`
+the same way (stop `host sql`).
 A consistent copy needs the host stopped for a few seconds:
 
 ```bash
@@ -94,7 +120,7 @@ docker run --rm -v 21id-serverless_data:/data:ro -v "$PWD/backups:/out" alpine \
 docker compose start host
 ```
 
-Copy the archive off the server. Store `SECRETS_KEY` separately: without it app secrets cannot be
+Encrypt the archive (it holds student data) before copying it off the server. Store `SECRETS_KEY` separately: without it app secrets cannot be
 read. Restore by extracting into the empty volume, then `chown -R 1000:1000`. Caddy certificates are
 in `caddy-data` and are re-issued if lost (mind Let's Encrypt rate limits).
 
@@ -118,4 +144,8 @@ Keep gVisor and Docker patched: `sudo apt-get update && sudo apt-get install --o
 
 - The query memory watchdog reads `/proc`, so it works on Linux only.
 - Request counts and rate limits are in memory and reset when the host restarts.
+- Unlisted apps (draft, pending, rejected, hidden) open only from 21ID by their owner, managers
+  and testers, hold one container per owner and run no schedules. The preview cookie is
+  partitioned; check it in Safari.
+- Data of applications deleted in web-app stays on disk until you remove it.
 - There is no per-app CPU accounting beyond the container limit.

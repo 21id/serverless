@@ -13,6 +13,15 @@ interface Instance {
   ready: Promise<string>;
   inflight: number;
   lastUsed: number;
+  busySince: number;
+  owner: string;
+  listed: boolean;
+}
+
+/** Who a container counts against. */
+export interface Tenant {
+  owner: string;
+  listed: boolean;
 }
 
 interface SupervisorOptions {
@@ -21,6 +30,8 @@ interface SupervisorOptions {
   maxRunning?: number;
   idleMs?: number;
   readyMs?: number;
+  /** A container busy without a pause for this long may be evicted anyway. */
+  maxBusyMs?: number;
   now?: () => number;
 }
 
@@ -47,9 +58,9 @@ export class Supervisor {
   }
 
   /** Run `use` against a started container of the app. */
-  async with<T>(appId: string, use: (address: string) => Promise<T>): Promise<T> {
-    const instance = this.#instance(appId);
-    instance.inflight++;
+  async with<T>(appId: string, tenant: Tenant, use: (address: string) => Promise<T>): Promise<T> {
+    const instance = this.#instance(appId, tenant);
+    if (!instance.inflight++) instance.busySince = this.#now();
     try {
       return await use(await instance.ready);
     } finally {
@@ -58,20 +69,42 @@ export class Supervisor {
     }
   }
 
-  #instance(appId: string): Instance {
+  /**
+   * The container to stop before another may start, if any. One owner holds at most two
+   * slots (one while unlisted), and unlisted apps together never take the slots of listed ones.
+   */
+  #victim({ owner, listed }: Tenant): string | undefined {
+    const max = this.options.maxRunning ?? 5;
+    const all = [...this.#apps];
+    const own = all.filter(([, i]) => i.owner === owner);
+    const unlisted = all.filter(([, i]) => !i.listed);
+    const full =
+      own.length >= (listed ? 2 : 1) ? own : !listed && unlisted.length >= Math.max(1, max - 3) ? unlisted : all.length >= max ? all : null;
+    if (!full) return;
+    const stale = this.#now() - (this.options.maxBusyMs ?? 120_000);
+    const [victim] = full
+      .filter(([, i]) => i.inflight === 0 || i.busySince < stale)
+      .sort(([, a], [, b]) => a.lastUsed - b.lastUsed);
+    if (!victim) throw new RpcError(503, "busy", "All application slots are busy, try again", { retry_after: 5 });
+    return victim[0];
+  }
+
+  #instance(appId: string, tenant: Tenant): Instance {
     const existing = this.#apps.get(appId);
     if (existing) return existing;
     // The slot is taken before anything is awaited, so the cap cannot be overrun.
-    let evicted: Promise<void> | undefined;
-    if (this.#apps.size >= (this.options.maxRunning ?? 5)) {
-      const [victim] = [...this.#apps]
-        .filter(([, i]) => i.inflight === 0)
-        .sort(([, a], [, b]) => a.lastUsed - b.lastUsed);
-      if (!victim) throw new RpcError(503, "busy", "All application slots are busy, try again", { retry_after: 5 });
-      evicted = this.stop(victim[0]);
-    }
+    const victim = this.#victim(tenant);
+    const evicted = victim === undefined ? undefined : this.stop(victim);
     const token = randomBytes(32).toString("base64url");
-    const instance: Instance = { token, inflight: 0, lastUsed: this.#now(), ready: Promise.resolve("") };
+    const instance: Instance = {
+      token,
+      inflight: 0,
+      lastUsed: this.#now(),
+      busySince: 0,
+      owner: tenant.owner,
+      listed: tenant.listed,
+      ready: Promise.resolve(""),
+    };
     this.#apps.set(appId, instance);
     this.#tokens.set(token, appId);
     instance.ready = (async () => {
@@ -94,11 +127,13 @@ export class Supervisor {
   }
 
   async #wait(address: string) {
-    const deadline = Date.now() + (this.options.readyMs ?? 8000);
+    const deadline = Date.now() + (this.options.readyMs ?? 15_000);
     for (;;) {
       try {
-        const response = await fetch(`http://${address}/_21id/ready`, { signal: AbortSignal.timeout(1000), proxy: "" });
-        if (response.ok) return;
+        // Tenant code shares this server and may answer anything: a redirect is never followed.
+        const response = await fetch(`http://${address}/_21id/ready`, { redirect: "manual", signal: AbortSignal.timeout(1000), proxy: "" });
+        void response.body?.cancel();
+        if (response.status === 200) return;
         if (response.status === 500) break;
       } catch {}
       if (Date.now() > deadline) break;
@@ -126,6 +161,10 @@ export class Supervisor {
     await Promise.all(
       [...this.#apps].filter(([, i]) => i.inflight === 0 && i.lastUsed <= limit).map(([appId]) => this.stop(appId)),
     );
+    // A container whose stop failed earlier is still there: try again.
+    for (const { appId } of await this.options.runner.list()) {
+      if (!this.#apps.has(appId) && !this.#stopping.has(appId)) await this.options.runner.stop(appId);
+    }
   }
 
   /** Containers left by an earlier host process hold tokens nobody knows. */

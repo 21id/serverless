@@ -2,7 +2,7 @@ import { timingSafeEqual } from "node:crypto";
 import { networkInterfaces } from "node:os";
 import { BadRequest, docker, type DockerOptions } from "./docker.ts";
 
-export { containerSpec, docker, IMAGE, LABEL } from "./docker.ts";
+export { checkEngine, containerSpec, docker, IMAGE, LABEL } from "./docker.ts";
 
 type Env = Record<string, string | undefined>;
 

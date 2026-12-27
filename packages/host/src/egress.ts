@@ -1,6 +1,7 @@
 // Outbound proxy for app containers: we resolve names, check every address, and connect to it.
 import { lookup } from "node:dns/promises";
 import { BlockList, connect, createServer, isIP, type Socket } from "node:net";
+import { concurrency } from "./limits.ts";
 
 const reserved = new BlockList();
 for (const [net, bits] of [
@@ -103,7 +104,8 @@ export function startEgress(options: EgressOptions, listen: { port: number; host
     try {
       addresses = isIP(host) ? [host] : await resolve(host);
     } catch {
-      return refuse("502 Bad Gateway");
+      // The same answer as for a private name, so names on our networks cannot be mapped.
+      return refuse("403 Forbidden");
     }
     // One private answer refuses the name; the connection uses the address that was checked.
     const allowed = addresses.length > 0 && addresses.every((a) => isPublicAddress(a, options.blocked));
@@ -147,7 +149,12 @@ export function startEgress(options: EgressOptions, listen: { port: number; host
     });
   }
 
+  // Each app has its own network, so the source address names the app even before it authenticates.
+  const connections = concurrency();
   const server = createServer((client) => {
+    const release = connections(client.remoteAddress ?? "", 64);
+    if (!release) return void client.destroy();
+    client.on("close", release);
     sockets.add(client);
     client.on("close", () => sockets.delete(client));
     client.on("error", () => client.destroy());
@@ -166,6 +173,7 @@ export function startEgress(options: EgressOptions, listen: { port: number; host
     };
     client.on("data", onData);
   });
+  server.maxConnections = 512;
   return new Promise<{ port: number; stop(): void }>((done, fail) => {
     server.once("error", fail);
     server.listen(listen.port, listen.hostname, () =>
