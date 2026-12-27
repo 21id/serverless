@@ -1,0 +1,283 @@
+// Everything on disk that belongs to one app: versions, secrets and logs.
+import { createCipheriv, createDecipheriv, createHash, randomBytes } from "node:crypto";
+import { appendFileSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { dirname, join, relative, sep } from "node:path";
+import { parseCron, type Cron } from "./cron.ts";
+import { RpcError } from "./errors.ts";
+import { appDir } from "./store.ts";
+import { readArchive, safePath, tarGz } from "./tar.ts";
+
+const KEEP_VERSIONS = 5;
+const SECRET_NAME = /^(?!TWENTYONE_|BUN_|NODE_|LD_)(?!(?:[A-Z0-9_]*_PROXY|PATH|HOME)$)[A-Z][A-Z0-9_]{0,63}$/;
+const LOG_BYTES = 10 * 1024 * 1024;
+const LOG_AGE = 7 * 24 * 3600 * 1000;
+const READABLE = /^(source|public)\//;
+
+interface Version {
+  version: number;
+  created_at: string;
+  by: string;
+  size: number;
+  hash: string;
+  /** False for versions uploaded without source/**: only their public files can be read. */
+  source?: boolean;
+}
+
+interface State {
+  active: number | null;
+  last: number;
+  versions: Version[];
+}
+
+export interface Schedule {
+  cron: string;
+  path: string;
+  match: Cron;
+}
+
+interface LogEntry {
+  seq: number;
+  at: string;
+  level: string;
+  message: string;
+}
+
+function readJson<T>(path: string, fallback: T): T {
+  try {
+    return JSON.parse(readFileSync(path, "utf8")) as T;
+  } catch (error) {
+    if ((error as { code?: string }).code === "ENOENT") return fallback;
+    throw error;
+  }
+}
+
+function writeJson(path: string, value: unknown) {
+  mkdirSync(dirname(path), { recursive: true, mode: 0o700 });
+  writeFileSync(path + ".tmp", JSON.stringify(value), { mode: 0o600 });
+  renameSync(path + ".tmp", path);
+}
+
+function parseSchedules(manifest: { schedules?: unknown }): Schedule[] {
+  const list = manifest.schedules ?? [];
+  const bad = (message: string) => new RpcError(422, "invalid_manifest", message);
+  if (!Array.isArray(list) || list.length > 5) throw bad("At most 5 schedules");
+  return list.map((item) => {
+    const { cron, path } = (item ?? {}) as { cron?: unknown; path?: unknown };
+    if (typeof cron !== "string" || typeof path !== "string" || !/^\/api\/[A-Za-z0-9/_.-]{0,200}$/.test(path) || path.includes("..")) {
+      throw bad("A schedule needs cron and a path under /api/");
+    }
+    try {
+      return { cron, path, match: parseCron(cron) };
+    } catch (error) {
+      throw bad((error as Error).message);
+    }
+  });
+}
+
+export class Releases {
+  #schedules = new Map<string, Schedule[]>();
+  #seq = new Map<string, number>();
+  constructor(
+    private dataDir: string,
+    private secretKey: Buffer,
+  ) {}
+
+  #path(appId: string, ...parts: string[]) {
+    return join(appDir(this.dataDir, appId), ...parts);
+  }
+
+  state(appId: string): State {
+    return readJson<State>(this.#path(appId, "state.json"), { active: null, last: 0, versions: [] });
+  }
+
+  deploy(appId: string, archive: Uint8Array, by: string): Version {
+    const files = readArchive(archive);
+    const raw = files.get("manifest.json");
+    if (!raw) throw new RpcError(422, "invalid_manifest", "manifest.json is missing");
+    let manifest: { appId?: unknown; schedules?: unknown };
+    try {
+      manifest = JSON.parse(Buffer.from(raw).toString("utf8"));
+    } catch {
+      throw new RpcError(422, "invalid_manifest", "manifest.json is not JSON");
+    }
+    if (manifest?.appId !== appId) throw new RpcError(422, "invalid_manifest", "manifest.json names another application");
+    const schedules = parseSchedules(manifest);
+    if (schedules.length && !files.has("server.js")) throw new RpcError(422, "invalid_manifest", "Schedules need a server");
+
+    const state = this.state(appId);
+    const version = state.last + 1;
+    const root = this.#path(appId, "versions", String(version));
+    rmSync(root, { recursive: true, force: true });
+    mkdirSync(root, { recursive: true, mode: 0o700 });
+    for (const [name, body] of files) {
+      const target = join(root, name);
+      mkdirSync(dirname(target), { recursive: true, mode: 0o700 });
+      writeFileSync(target, body, { flag: "wx", mode: 0o600 });
+    }
+    const entry: Version = {
+      version,
+      created_at: new Date().toISOString(),
+      by,
+      size: archive.length,
+      hash: createHash("sha256").update(archive).digest("hex"),
+      source: files.keys().some((name) => name.startsWith("source/")),
+    };
+    state.last = state.active = version;
+    state.versions.push(entry);
+    while (state.versions.length > KEEP_VERSIONS) {
+      const old = state.versions.shift()!;
+      rmSync(this.#path(appId, "versions", String(old.version)), { recursive: true, force: true });
+    }
+    writeJson(this.#path(appId, "state.json"), state);
+    this.#schedules.set(appId, schedules);
+    return entry;
+  }
+
+  rollback(appId: string, version?: number): number {
+    const state = this.state(appId);
+    const target =
+      version === undefined
+        ? state.versions.findLast((v) => v.version < (state.active ?? 0))
+        : state.versions.find((v) => v.version === version);
+    if (!target) throw new RpcError(404, "not_found", "No such version to roll back to");
+    state.active = target.version;
+    writeJson(this.#path(appId, "state.json"), state);
+    this.#schedules.delete(appId);
+    return target.version;
+  }
+
+  /** Directory of the live version, or null before the first deploy. */
+  activeDir(appId: string): string | null {
+    const { active } = this.state(appId);
+    return active === null ? null : this.#path(appId, "versions", String(active));
+  }
+
+  // The files of a kept version that its owner may read: source/** and public/**.
+
+  #version(appId: string, version: number) {
+    const found = this.state(appId).versions.find((v) => v.version === version);
+    if (!found) throw new RpcError(404, "not_found", "No such version");
+    return { source: found.source === true, root: this.#path(appId, "versions", String(found.version)) };
+  }
+
+  files(appId: string, version: number) {
+    const { source, root } = this.#version(appId, version);
+    const items = readdirSync(root, { recursive: true, withFileTypes: true })
+      .filter((entry) => entry.isFile())
+      .map((entry) => relative(root, join(entry.parentPath, entry.name)).replaceAll(sep, "/"))
+      .filter((path) => READABLE.test(path))
+      .sort()
+      .map((path) => ({ path, size: statSync(join(root, path)).size }));
+    return { version, source, items };
+  }
+
+  /** Full path of one readable file. */
+  file(appId: string, version: number, path: string): string {
+    const { root } = this.#version(appId, version);
+    const missing = new RpcError(404, "not_found", "No such file");
+    try {
+      safePath(path);
+      if (!READABLE.test(path) || !statSync(join(root, path)).isFile()) throw missing;
+    } catch {
+      throw missing;
+    }
+    return join(root, path);
+  }
+
+  download(appId: string, version: number): Uint8Array<ArrayBuffer> {
+    const root = this.#path(appId, "versions", String(version));
+    return tarGz(this.files(appId, version).items.map(({ path }) => ({ path, data: readFileSync(join(root, path)) })));
+  }
+
+  schedules(appId: string): Schedule[] {
+    let list = this.#schedules.get(appId);
+    if (!list) {
+      const dir = this.activeDir(appId);
+      list = dir ? parseSchedules(readJson(join(dir, "manifest.json"), {})) : [];
+      this.#schedules.set(appId, list);
+    }
+    return list;
+  }
+
+  // Secrets: AES-256-GCM, bound to the app and the name.
+
+  #stored(appId: string) {
+    return readJson<Record<string, { data: string; updated_at: string }>>(this.#path(appId, "secrets.json"), {});
+  }
+
+  setSecret(appId: string, name: string, value: unknown) {
+    if (!SECRET_NAME.test(name)) throw new RpcError(422, "invalid_name", "Use A-Z, 0-9 and _; reserved names are refused");
+    if (typeof value !== "string" || Buffer.byteLength(value) > 4096 || value.includes("\0")) {
+      throw new RpcError(422, "invalid_value", "A secret is text up to 4 KB");
+    }
+    const all = this.#stored(appId);
+    if (!Object.hasOwn(all, name) && Object.keys(all).length >= 32) throw new RpcError(413, "quota_exceeded", "At most 32 secrets");
+    const iv = randomBytes(12);
+    const cipher = createCipheriv("aes-256-gcm", this.secretKey, iv).setAAD(Buffer.from(`${appId}/${name}`));
+    const body = Buffer.concat([cipher.update(value, "utf8"), cipher.final()]);
+    all[name] = { data: Buffer.concat([iv, cipher.getAuthTag(), body]).toString("base64"), updated_at: new Date().toISOString() };
+    writeJson(this.#path(appId, "secrets.json"), all);
+  }
+
+  deleteSecret(appId: string, name: string) {
+    const all = this.#stored(appId);
+    if (!Object.hasOwn(all, name)) throw new RpcError(404, "not_found", "No such secret");
+    delete all[name];
+    writeJson(this.#path(appId, "secrets.json"), all);
+  }
+
+  secretNames(appId: string) {
+    return Object.entries(this.#stored(appId)).map(([name, { updated_at }]) => ({ name, updated_at }));
+  }
+
+  secrets(appId: string): Record<string, string> {
+    return Object.fromEntries(
+      Object.entries(this.#stored(appId)).map(([name, { data }]) => {
+        const raw = Buffer.from(data, "base64");
+        const decipher = createDecipheriv("aes-256-gcm", this.secretKey, raw.subarray(0, 12))
+          .setAAD(Buffer.from(`${appId}/${name}`))
+          .setAuthTag(raw.subarray(12, 28));
+        return [name, Buffer.concat([decipher.update(raw.subarray(28)), decipher.final()]).toString("utf8")];
+      }),
+    );
+  }
+
+  // Logs: two files, rotated, so the total stays under 10 MB.
+
+  #logFiles(appId: string) {
+    return [this.#path(appId, "logs.1.jsonl"), this.#path(appId, "logs.jsonl")] as const;
+  }
+
+  #entries(appId: string): LogEntry[] {
+    return this.#logFiles(appId).flatMap((file) => {
+      try {
+        return readFileSync(file, "utf8")
+          .split("\n")
+          .filter(Boolean)
+          .map((line) => JSON.parse(line) as LogEntry);
+      } catch (error) {
+        if ((error as { code?: string }).code === "ENOENT") return [];
+        throw error;
+      }
+    });
+  }
+
+  log(appId: string, level: string, message: string) {
+    let seq = this.#seq.get(appId) ?? this.#entries(appId).at(-1)?.seq ?? 0;
+    this.#seq.set(appId, ++seq);
+    // Control characters could rewrite a developer's terminal.
+    const clean = message.slice(0, 8192).replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, (c) => `\\x${c.charCodeAt(0).toString(16).padStart(2, "0")}`);
+    const entry: LogEntry = { seq, at: new Date().toISOString(), level: level.slice(0, 8), message: clean };
+    const [previous, current] = this.#logFiles(appId);
+    mkdirSync(dirname(current), { recursive: true, mode: 0o700 });
+    appendFileSync(current, JSON.stringify(entry) + "\n", { mode: 0o600 });
+    if (statSync(current).size > LOG_BYTES / 2) renameSync(current, previous);
+  }
+
+  logs(appId: string, after = 0, limit = 1000): LogEntry[] {
+    const oldest = new Date(Date.now() - LOG_AGE).toISOString();
+    return this.#entries(appId)
+      .filter((e) => e.seq > after && e.at >= oldest)
+      .slice(0, limit);
+  }
+}

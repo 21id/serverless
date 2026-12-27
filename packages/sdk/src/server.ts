@@ -1,0 +1,315 @@
+/** Server side of a 21ID mini-app. Works on 21ID hosting; `verifyLaunch` works anywhere. */
+
+const ISSUER = "https://app.21id.uz";
+const KEYS_URL = `${ISSUER}/.well-known/21id-launch-keys.json`;
+const KEYS_TTL = 300_000;
+const KEYS_MIN_REFETCH = 30_000;
+const SKEW = 30;
+const SESSION_PREFIX = "21mini_";
+
+export const SESSION_PATH = "/api/21id/session";
+
+export type FetchLike = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
+
+export interface LaunchClaims {
+  iss: string;
+  aud: string;
+  sub: string;
+  nickname: string;
+  campus?: string;
+  wave?: string;
+  iat: number;
+  exp: number;
+  jti: string;
+  sandbox?: boolean;
+  lang?: string;
+  scopes: string[];
+  [claim: string]: unknown;
+}
+
+export type LaunchErrorCode =
+  | "malformed"
+  | "bad_header"
+  | "unknown_key"
+  | "bad_signature"
+  | "wrong_issuer"
+  | "wrong_audience"
+  | "expired"
+  | "not_yet_valid"
+  | "keys_unavailable";
+
+export class LaunchError extends Error {
+  constructor(readonly code: LaunchErrorCode) {
+    super(`Launch data rejected: ${code}`);
+    this.name = "LaunchError";
+  }
+}
+
+export interface LaunchKey extends JsonWebKey {
+  kid?: string;
+}
+
+export interface VerifyOptions {
+  /** Your app id. Defaults to the one of the hosted app. */
+  appId?: string;
+  issuer?: string;
+  keysUrl?: string;
+  /** Use these public keys instead of fetching them. */
+  keys?: LaunchKey[];
+  /** Current time in seconds. */
+  now?: number;
+  fetch?: FetchLike;
+}
+
+const env = (name: string): string | undefined => globalThis.process?.env?.[name];
+
+const keyCache = new Map<string, { keys: LaunchKey[]; at: number }>();
+
+async function fetchKeys(url: string, fetcher: FetchLike, maxAge: number): Promise<LaunchKey[]> {
+  const cached = keyCache.get(url);
+  if (cached && Date.now() - cached.at < maxAge) return cached.keys;
+  let keys: LaunchKey[];
+  try {
+    const response = await fetcher(url);
+    if (!response.ok) throw new Error();
+    keys = ((await response.json()) as { keys: LaunchKey[] }).keys;
+  } catch {
+    if (cached) return cached.keys;
+    throw new LaunchError("keys_unavailable");
+  }
+  keyCache.set(url, { keys, at: Date.now() });
+  return keys;
+}
+
+function decode(part: string): Uint8Array<ArrayBuffer> {
+  const binary = atob(part.replaceAll("-", "+").replaceAll("_", "/"));
+  return Uint8Array.from(binary, (c) => c.charCodeAt(0));
+}
+
+function decodeJson(part: string): any {
+  return JSON.parse(new TextDecoder().decode(decode(part)));
+}
+
+/** Checks signature, issuer, audience and lifetime of launch data. Throws `LaunchError`. */
+export async function verifyLaunch(data: string, options: VerifyOptions = {}): Promise<LaunchClaims> {
+  const appId = options.appId ?? env("TWENTYONE_APP_ID");
+  if (!appId) throw new Error("verifyLaunch needs `appId`");
+  let header: any, claims: any, signature: Uint8Array<ArrayBuffer>, signed: Uint8Array<ArrayBuffer>;
+  try {
+    const parts = data.split(".");
+    if (parts.length !== 3) throw new Error();
+    header = decodeJson(parts[0]!);
+    claims = decodeJson(parts[1]!);
+    signature = decode(parts[2]!);
+    signed = new TextEncoder().encode(`${parts[0]}.${parts[1]}`);
+  } catch {
+    throw new LaunchError("malformed");
+  }
+  if (header?.alg !== "EdDSA" || header.typ !== "21id-launch+jwt" || typeof header.kid !== "string")
+    throw new LaunchError("bad_header");
+
+  const url = options.keysUrl ?? env("TWENTYONE_LAUNCH_KEYS_URL") ?? KEYS_URL;
+  const fetcher = options.fetch ?? fetch;
+  const find = (keys: LaunchKey[]) => keys.find((k) => k.kid === header.kid);
+  let jwk = find(options.keys ?? (await fetchKeys(url, fetcher, KEYS_TTL)));
+  // An unknown key id usually means the key was rotated.
+  if (!jwk && !options.keys) jwk = find(await fetchKeys(url, fetcher, KEYS_MIN_REFETCH));
+  if (!jwk) throw new LaunchError("unknown_key");
+
+  const key = await crypto.subtle.importKey("jwk", { kty: "OKP", crv: "Ed25519", x: jwk.x }, { name: "Ed25519" }, false, [
+    "verify",
+  ]);
+  if (!(await crypto.subtle.verify({ name: "Ed25519" }, key, signature, signed))) throw new LaunchError("bad_signature");
+
+  const now = options.now ?? Date.now() / 1000;
+  if (claims.iss !== (options.issuer ?? ISSUER)) throw new LaunchError("wrong_issuer");
+  if (claims.aud !== appId) throw new LaunchError("wrong_audience");
+  if (typeof claims.exp !== "number" || now >= claims.exp + SKEW) throw new LaunchError("expired");
+  if (typeof claims.iat !== "number" || claims.iat > now + SKEW) throw new LaunchError("not_yet_valid");
+  return claims as LaunchClaims;
+}
+
+export class RpcError extends Error {
+  constructor(
+    readonly code: string,
+    message: string,
+    readonly status: number,
+    readonly retryAfter?: number,
+  ) {
+    super(message);
+    this.name = "RpcError";
+  }
+}
+
+async function rpc<T>(method: string, params: unknown): Promise<T> {
+  const url = env("TWENTYONE_RPC_URL");
+  const token = env("TWENTYONE_RPC_TOKEN");
+  if (!url || !token) throw new Error("No 21ID runtime: run the app with `21id dev` or deploy it");
+  const response = await fetch(url, {
+    method: "POST",
+    headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+    body: JSON.stringify({ method, params }),
+    // The runtime is on the internal network, never behind the egress proxy.
+    proxy: "",
+  } as RequestInit);
+  const body = (await response.json().catch(() => null)) as
+    | { result?: T; error?: { code: string; message: string; retry_after?: number } }
+    | null;
+  if (!body || body.error || !response.ok) {
+    const error = body?.error;
+    throw new RpcError(error?.code ?? "rpc_failed", error?.message ?? "Runtime call failed", response.status, error?.retry_after);
+  }
+  return body.result as T;
+}
+
+export type SqlValue = string | number | boolean | null | Uint8Array;
+export type Row = Record<string, any>;
+export interface QueryResult<T = Row> {
+  rows: T[];
+  changes: number;
+  lastInsertRowid: number;
+}
+export interface Statement {
+  sql: string;
+  params?: SqlValue[];
+}
+export interface Migration {
+  id: string;
+  sql: string | string[];
+}
+
+const toWire = (value: SqlValue) => (value instanceof Uint8Array ? { $blob: Buffer.from(value).toString("base64") } : value);
+const wire = (s: Statement) => ({ sql: s.sql, params: s.params?.map(toWire) });
+function fromWire<T>(result: QueryResult<any>): QueryResult<T> {
+  for (const row of result.rows)
+    for (const key in row)
+      if (typeof row[key]?.$blob === "string") row[key] = new Uint8Array(Buffer.from(row[key].$blob, "base64"));
+  return result;
+}
+
+/** The app's own SQLite database. One statement per query, always with `?` parameters. */
+export const db = {
+  async query<T = Row>(sql: string, params?: SqlValue[]): Promise<QueryResult<T>> {
+    return fromWire<T>(await rpc("db.query", wire({ sql, params })));
+  },
+  /** Runs all statements in one transaction. */
+  async batch<T = Row>(statements: Statement[]): Promise<QueryResult<T>[]> {
+    const { results } = await rpc<{ results: QueryResult[] }>("db.batch", { statements: statements.map(wire) });
+    return results.map((r) => fromWire<T>(r));
+  },
+  /** Applies migrations that have not run yet, in order. */
+  migrate: (migrations: Migration[]) => rpc<{ applied: string[] }>("db.migrate", { migrations }),
+};
+
+/** Key-value cache with optional time to live in seconds. */
+export const kv = {
+  get: async <T = unknown>(key: string): Promise<T | null> => (await rpc<{ value: T | null }>("kv.get", { key })).value,
+  set: async (key: string, value: unknown, options: { ttl?: number } = {}): Promise<void> => {
+    await rpc("kv.set", { key, value, ttl: options.ttl });
+  },
+  delete: async (key: string): Promise<void> => {
+    await rpc("kv.delete", { key });
+  },
+  list: (options: { prefix?: string; limit?: number; after?: string } = {}) =>
+    rpc<{ keys: string[]; cursor: string | null }>("kv.list", options),
+};
+
+export interface User {
+  sub: string;
+  nickname: string;
+  campus?: string;
+  wave?: string;
+  [claim: string]: unknown;
+}
+export interface Session {
+  token: string;
+  user: User;
+}
+
+export type Api21Method = "me" | "contacts" | "communities" | "card" | "directory.search" | "messages.send";
+export type School21OwnMethod = "profile" | "projects" | "points" | "xpHistory" | "skills" | "coalition" | "badges";
+/** Need the admin-granted `school:students:read` scope. */
+export type School21AllMethod =
+  | "campuses"
+  | "campusStudents"
+  | "student"
+  | "studentProjects"
+  | "studentPoints"
+  | "studentXpHistory"
+  | "studentCoalition"
+  | "projects.graph"
+  | "project";
+
+const call = <T>(api: "21id" | "school21", method: string, params: object, session: Session | null) =>
+  rpc<T>("call", { api, method, params, session: session?.token ?? null });
+
+/** 21ID data of the signed-in student. */
+export const api21 = <T = any>(method: Api21Method, session: Session, params: object = {}) =>
+  call<T>("21id", method, params, session);
+
+/** School 21 data. Without a session only the all-students methods work. */
+export function school21<T = any>(method: School21OwnMethod, session: Session, params?: object): Promise<T>;
+export function school21<T = any>(method: School21AllMethod, session: Session | null, params?: object): Promise<T>;
+export function school21<T = any>(method: string, session: Session | null, params: object = {}): Promise<T> {
+  return call<T>("school21", method, params, session);
+}
+
+const bearer = (request: Request) => {
+  const token = request.headers.get("authorization")?.replace(/^Bearer /, "");
+  return token?.startsWith(SESSION_PREFIX) ? token : null;
+};
+
+/** The signed-in student of a request, or null. Checked with 21ID, so revocation applies at once. */
+export async function session(request: Request): Promise<Session | null> {
+  const token = bearer(request);
+  if (!token) return null;
+  try {
+    const user = await rpc<User>("call", { api: "21id", method: "me", params: {}, session: token });
+    return { token, user };
+  } catch (error) {
+    if (error instanceof RpcError && ["invalid_session", "consent_required"].includes(error.code)) return null;
+    throw error;
+  }
+}
+
+/**
+ * Sign-in route used by the client's `connect()`. Call it first in `fetch`;
+ * it returns null for every other request.
+ */
+export async function handleSession(request: Request): Promise<Response | null> {
+  if (new URL(request.url).pathname !== SESSION_PATH) return null;
+  const headers = { "cache-control": "no-store" };
+  if (request.method === "GET") return Response.json({ appId: env("TWENTYONE_APP_ID") }, { headers });
+  if (request.method !== "POST") return new Response(null, { status: 405 });
+  const body = (await request.json().catch(() => null)) as { launch_data?: unknown; access_token?: unknown } | null;
+  const params =
+    typeof body?.launch_data === "string"
+      ? { launch_data: body.launch_data }
+      : typeof body?.access_token === "string"
+        ? { access_token: body.access_token }
+        : null;
+  if (!params) return Response.json({ error: "launch_data or access_token required" }, { status: 400, headers });
+  try {
+    return Response.json(await rpc("session", params), { headers });
+  } catch (error) {
+    if (!(error instanceof RpcError)) throw error;
+    return Response.json({ error: error.code }, { status: error.status >= 500 ? 502 : 401, headers });
+  }
+}
+
+/** Secrets set with `21id secrets set`; they arrive as environment variables. */
+export const secrets = {
+  get: (name: string): string | undefined => env(name),
+  require(name: string): string {
+    const value = env(name);
+    if (value === undefined) throw new Error(`Secret ${name} is not set: \`21id secrets set ${name}\``);
+    return value;
+  },
+};
+
+/** Shown by `21id logs`. Never log launch data or session tokens. */
+export const log = {
+  info: (...args: unknown[]) => console.log(...args),
+  warn: (...args: unknown[]) => console.warn(...args),
+  error: (...args: unknown[]) => console.error(...args),
+};

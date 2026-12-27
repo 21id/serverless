@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <meta name="color-scheme" content="light dark" />
+    <title>Starter</title>
+    <link rel="icon" href="./icon.svg" type="image/svg+xml" />
+    <link rel="stylesheet" href="./style.css" />
+  </head>
+  <body>
+    <header class="topbar">
+      <button class="iconbtn" id="back" type="button" aria-label="Back" hidden></button>
+      <img class="appicon" id="appicon" src="./icon.svg" alt="" width="36" height="36" />
+      <div class="topbar-title">
+        <strong id="title">Starter</strong>
+        <span id="subtitle">Signing in…</span>
+      </div>
+      <button class="iconbtn" id="menu" type="button" aria-label="Menu" aria-haspopup="dialog"></button>
+    </header>
+
+    <main id="view" tabindex="-1" aria-live="polite"></main>
+
+    <nav class="tabbar" aria-label="Sections">
+      <a href="#home" data-tab="home"><span>Home</span></a>
+      <a href="#list" data-tab="list"><span>Ideas</span></a>
+      <a href="#new" data-tab="new"><span>New</span></a>
+      <a href="#me" data-tab="me"><span>Me</span></a>
+    </nav>
+
+    <dialog class="sheet" id="sheet" aria-label="Menu"></dialog>
+    <p class="toast" id="toast" role="status"></p>
+    <script type="module" src="./main.ts"></script>
+  </body>
+</html>

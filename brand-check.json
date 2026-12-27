@@ -1,0 +1,5 @@
+{
+  "ignore": [
+    { "file": "examples/starter/**", "reason": "A neutral template for students' own apps, not a 21ID page" }
+  ]
+}

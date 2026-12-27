@@ -1,0 +1,21 @@
+# Traefik dynamic configuration (Dokploy: Traefik -> File System, or /etc/dokploy/traefik/dynamic/).
+# TLS is not terminated here: Caddy owns the certificates. TCP routers are matched before HTTP
+# routers, so never write a catch-all such as HostSNI(`*`): it would take 21id.uz away.
+tcp:
+  routers:
+    21id-apps:
+      entryPoints: [websecure]
+      rule: HostSNIRegexp(`^[a-z0-9-]+\.21app\.uz$`)
+      service: 21id-caddy
+      tls:
+        passthrough: true
+  services:
+    21id-caddy:
+      loadBalancer:
+        serversTransport: 21id-proxy-protocol
+        servers:
+          - address: 21id-caddy:443
+  serversTransports:
+    21id-proxy-protocol:
+      proxyProtocol:
+        version: 2

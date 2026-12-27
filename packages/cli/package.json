@@ -1,0 +1,13 @@
+{
+  "name": "21id-cli",
+  "version": "0.1.0",
+  "type": "module",
+  "description": "Build, run and deploy 21ID mini-apps",
+  "bin": { "21id": "./src/bin.ts" },
+  "engines": { "bun": ">=1.4.5" },
+  "files": ["src"],
+  "dependencies": {
+    "@21id/app": "workspace:*",
+    "@21id/host": "workspace:*"
+  }
+}

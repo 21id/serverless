@@ -1,0 +1,55 @@
+import { RpcError } from "./errors.ts";
+
+export interface WebApp {
+  url: string;
+  fetch?: (request: Request) => Response | Promise<Response>;
+}
+
+export interface HostedApp {
+  id: string;
+  slug: string;
+  status: "draft" | "pending" | "approved" | "rejected" | "suspended";
+  hidden: boolean;
+  domains: string[];
+}
+
+export function webAppClient(webApp: WebApp, token: string) {
+  const send = webApp.fetch ?? fetch;
+  async function request(path: string, body?: unknown): Promise<any> {
+    let response: Response;
+    try {
+      response = await send(
+        new Request(new URL("/api/internal/mini" + path, webApp.url), {
+          method: body === undefined ? "GET" : "POST",
+          headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+          body: body === undefined ? undefined : JSON.stringify(body),
+          redirect: "manual",
+          signal: AbortSignal.timeout(8000),
+        }),
+      );
+    } catch {
+      throw new RpcError(502, "upstream_unavailable", "21ID is unavailable");
+    }
+    const data = (await response.json().catch(() => null)) as any;
+    if (response.ok && data !== null) return data;
+    // web-app answers {code, detail: "text"}; FastAPI's plain shape nests the object under detail.
+    const problem = typeof data?.detail === "object" && data.detail ? data.detail : (data?.error ?? data);
+    // Our own runtime token being refused is our fault, not the caller's.
+    const status = response.status >= 400 && response.status < 500 ? response.status : 502;
+    const retry = problem?.retry_after;
+    throw new RpcError(
+      status,
+      typeof problem?.code === "string" ? problem.code : "upstream_error",
+      typeof problem?.message === "string" ? problem.message : typeof problem?.detail === "string" ? problem.detail : "21ID refused the request",
+      typeof retry === "number" ? { retry_after: retry } : {},
+    );
+  }
+  return {
+    apps: async (): Promise<HostedApp[]> => (await request("/apps")).items,
+    authorize: (access_token: string, app_id: string, action: string): Promise<{ allowed: boolean; user_id: string }> =>
+      request("/authorize", { access_token, app_id, action }),
+    session: (body: { app_id: string; launch_data?: string; access_token?: string }) => request("/session", body),
+    call: (body: { app_id: string; session: string | null; api: string; method: string; params: unknown }) => request("/call", body),
+    apiLogs: (appId: string) => request(`/api-logs?app_id=${encodeURIComponent(appId)}`),
+  };
+}

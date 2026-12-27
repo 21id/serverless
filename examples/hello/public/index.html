@@ -1,0 +1,38 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+    <title>Hello, 21</title>
+    <link rel="stylesheet" href="./style.css" />
+  </head>
+  <body>
+    <main>
+      <header class="hero">
+        <div class="avatar" id="avatar" aria-hidden="true">21</div>
+        <div>
+          <h1 id="title">Signing in…</h1>
+          <p id="where" class="muted"></p>
+        </div>
+      </header>
+
+      <section class="card" id="progress" hidden>
+        <div class="row"><strong id="level"></strong><span class="muted" id="exp"></span></div>
+        <progress id="bar" max="1" value="0"></progress>
+      </section>
+
+      <section class="card" id="wall" hidden>
+        <h2>Wall</h2>
+        <form id="form">
+          <label class="visually-hidden" for="text">Your note</label>
+          <input id="text" maxlength="200" placeholder="Say hello to your peers" autocomplete="off" required />
+          <button>Post</button>
+        </form>
+        <ul id="notes"></ul>
+      </section>
+
+      <p id="status" role="status" class="muted"></p>
+    </main>
+    <script type="module" src="./main.ts"></script>
+  </body>
+</html>
