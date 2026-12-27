@@ -27,7 +27,12 @@ const fromDocs = (response: Response) => {
 serve(port("DEMO_ID_PORT"), async (request) => {
   const url = new URL(request.url);
   const { pathname } = url;
+  // The demo has no hosted pages: portal sign-in goes straight to the portal's e-mail step.
+  if (pathname === "/admin/oauth2/auth/requests/login")
+    return Response.json({ client: { client_id: "21id-portal", client_name: "21ID" } });
   if (pathname === "/oauth2/auth") {
+    if (url.searchParams.get("client_id") === "21id-portal")
+      return Response.redirect(`${env.DEMO_PORTAL}/signin?challenge=demo&method=email`, 302);
     const target = URL.parse(url.searchParams.get("redirect_uri") ?? "");
     if (!DOCS || target?.origin !== DOCS) return new Response("Unknown redirect_uri", { status: 400 });
     const code = crypto.randomUUID();

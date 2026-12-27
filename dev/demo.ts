@@ -102,6 +102,10 @@ export function webEnv(state: State) {
     OTP_KEY: state.secrets.otp,
     BOT_USERNAME: "demo_bot",
     HYDRA_ADMIN: urls(state).id,
+    // Portal sign-in starts at the fake Hydra, which sends the browser to the e-mail step.
+    HYDRA_PUBLIC: urls(state).id,
+    HYDRA_INTERNAL: urls(state).id,
+    PORTAL_ORIGIN: urls(state).portal,
     S3_ENDPOINT: "http://127.0.0.1:9",
     S3_REGION: "demo",
     S3_BUCKET: "demo",
