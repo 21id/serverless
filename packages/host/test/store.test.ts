@@ -121,3 +121,16 @@ test("a lock that is still being released is waited for", async () => {
   await write;
   expect(await store.call(APP_A, "kv.get", { key: "lock" })).toEqual({ value: 2 });
 });
+
+test("only so many database processes run: an idle one is stopped for the next app", async () => {
+  const dir = tempDir();
+  const one = new AppStore(dir.path, { maxProcesses: 1 });
+  try {
+    await one.call(APP_A, "kv.set", { key: "k", value: "a" });
+    await one.call(APP_B, "kv.set", { key: "k", value: "b" });
+    expect(await one.call(APP_A, "kv.get", { key: "k" })).toEqual({ value: "a" });
+  } finally {
+    one.close();
+    dir.remove();
+  }
+});

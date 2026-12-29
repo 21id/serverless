@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
-import { cp } from "node:fs/promises";
+import { chmod, cp, mkdir } from "node:fs/promises";
 import { join } from "node:path";
 import { startDev, type DevServer } from "../src/dev.ts";
 import { loadProject } from "../src/project.ts";
@@ -46,11 +46,72 @@ describe("21id dev with the hello example", () => {
   test("rebuilds and restarts the server when a file changes", async () => {
     const events = (await fetch(`${dev.portalUrl}/__dev/events`)).body!.getReader();
     await events.read();
-    // Let the file watcher settle before the change.
-    await Bun.sleep(100);
+    // macOS replays the changes made before the watcher started. Unchanged files must not rebuild.
+    const next = events.read();
+    expect(await Promise.race([next, Bun.sleep(600).then(() => "quiet")])).toBe("quiet");
     await Bun.write(join(t.home, "src/server.ts"), `export default { fetch: () => new Response("changed") };`);
-    expect(new TextDecoder().decode((await events.read()).value)).toStartWith("data: {}");
+    expect(new TextDecoder().decode((await next).value)).toStartWith("data: {}");
     expect(await (await fetch(`${dev.appUrl}/api/x`)).text()).toBe("changed");
     await events.cancel();
   });
+});
+
+test("the app gets its own .env secrets, but never runtime or interpreter settings", async () => {
+  const project = testContext({ fetch: async () => new Response(null, { status: 500 }) });
+  const names = ["API_KEY", "QUOTED", "TWENTYONE_RPC_TOKEN", "BUN_OPTIONS", "NODE_OPTIONS"];
+  await Bun.write(join(project.home, "21id.json"), JSON.stringify({ slug: "secrets", public: "public", server: "server.ts" }));
+  await Bun.write(join(project.home, "public/index.html"), "<p>x</p>");
+  await Bun.write(join(project.home, "server.ts"), `export default { fetch: () => Response.json(Object.fromEntries(${JSON.stringify(names)}.map((n) => [n, process.env[n] ?? null]))) };`);
+  await Bun.write(join(project.home, ".env"), `API_KEY=abc\nQUOTED="q q"\n# comment\nlower=1\nTWENTYONE_RPC_TOKEN=stolen\nBUN_OPTIONS=--smol\nNODE_OPTIONS=--inspect\n`);
+  const before = process.listeners("SIGINT");
+  const running = await startDev(project.context as any, await loadProject(project.home), { port: 0 });
+  const interrupt = process.listeners("SIGINT").filter((listener) => !before.includes(listener));
+  try {
+    const seen = (await (await fetch(`${running.appUrl}/api/env`)).json()) as Record<string, string | null>;
+    expect(seen).toMatchObject({ API_KEY: "abc", QUOTED: "q q", BUN_OPTIONS: null, NODE_OPTIONS: null });
+    expect(seen.TWENTYONE_RPC_TOKEN).not.toBe("stolen");
+    expect((await fetch(`${running.appUrl}/%E0%A4`)).status).toBe(400);
+    // Ctrl-C closes this server and no other listener of the process.
+    expect(interrupt).toHaveLength(1);
+    interrupt[0]!("SIGINT");
+    while (process.listeners("SIGINT").length > before.length) await Bun.sleep(5);
+    await expect(fetch(`${running.appUrl}/api/env`)).rejects.toThrow();
+  } finally {
+    await running.stop();
+  }
+});
+
+test("a broken app server is reported and the portal learns of the fix", async () => {
+  const project = testContext({ fetch: async () => new Response(null, { status: 500 }) });
+  await Bun.write(join(project.home, "21id.json"), JSON.stringify({ slug: "crash", public: "public", server: "server.ts" }));
+  await Bun.write(join(project.home, "public/index.html"), "<p>x</p>");
+  await Bun.write(join(project.home, "server.ts"), `throw new Error("boot"); export default {};`);
+  const running = await startDev(project.context as any, await loadProject(project.home), { port: 0 });
+  try {
+    expect(project.err.join("\n")).toContain("Build failed: The app server exited");
+    const gone = new AbortController();
+    const events = (await fetch(`${running.portalUrl}/__dev/events`, { signal: gone.signal })).body!.getReader();
+    await events.read();
+    await Bun.write(join(project.home, "server.ts"), `export default { fetch: () => new Response("fixed") };`);
+    expect(new TextDecoder().decode((await events.read()).value)).toStartWith("data: {}");
+    expect(await (await fetch(`${running.appUrl}/api/x`)).text()).toBe("fixed");
+    // A closed tab is forgotten by the server.
+    gone.abort();
+    await Bun.sleep(50);
+    // A folder that cannot be read is left out of the watch; a change elsewhere still rebuilds.
+    const again = (await fetch(`${running.portalUrl}/__dev/events`)).body!.getReader();
+    await again.read();
+    const locked = join(project.home, "locked");
+    await mkdir(locked, { mode: 0o000 });
+    try {
+      await Bun.write(join(project.home, "public/index.html"), "<p>changed</p>");
+      await again.read();
+      expect(await (await fetch(running.appUrl)).text()).toContain("changed");
+    } finally {
+      await chmod(locked, 0o700);
+      await again.cancel();
+    }
+  } finally {
+    await running.stop();
+  }
 });

@@ -42,13 +42,6 @@ describe("device login", () => {
     expect(await run(["login", "--json"], t.context)).toBe(1);
     expect(failure(t.out)).toBe("login_expired");
   });
-  test("logout revokes and removes the token", async () => {
-    const t = cli();
-    await run(["login"], t.context);
-    expect(await run(["logout"], t.context)).toBe(0);
-    expect(t.issuer.seen.at(-1)!.get("token")).toBe("rt1");
-    expect(await Bun.file(t.token).exists()).toBe(false);
-  });
 });
 
 describe("authorised calls", () => {
@@ -88,5 +81,160 @@ describe("authorised calls", () => {
     expect(failure(t.out)).toBe("invalid_origin");
     await expect(authorized(t.context as Context, "https://evil.example/x")).rejects.toMatchObject({ code: "origin_mismatch" });
     expect(hosts).not.toContain("https://evil.example");
+  });
+});
+
+describe("an old token", () => {
+  /** A signed-in CLI whose token has expired; `grant` answers the refresh. */
+  async function expired(grant: () => Response) {
+    const t = cli([null]);
+    await run(["login"], t.context);
+    const stored = await Bun.file(t.token).json();
+    await Bun.write(t.token, JSON.stringify({ ...stored, expires_at: 0 }));
+    const fetch = t.context.fetch!;
+    const forms: URLSearchParams[] = [];
+    t.context.fetch = async (input, init) => {
+      if (!String(input).endsWith("/oauth2/token")) return fetch(input, init);
+      forms.push(new URLSearchParams(String(init?.body)));
+      return grant();
+    };
+    return { ...t, forms };
+  }
+
+  test("is refreshed before the call, and the new one is stored", async () => {
+    const t = await expired(() => Response.json({ access_token: "new", expires_in: 3600 }));
+    expect(await run(["apps"], t.context)).toBe(0);
+    expect(t.forms[0]!.get("refresh_token")).toBe("rt1");
+    expect(await Bun.file(t.token).json()).toMatchObject({ access_token: "new", refresh_token: "rt1" });
+  });
+  test("is removed when 21ID no longer accepts the refresh token", async () => {
+    const t = await expired(() => Response.json({ error: "invalid_grant" }, { status: 400 }));
+    expect(await run(["apps", "--json"], t.context)).toBe(1);
+    expect(failure(t.out)).toBe("session_expired");
+    expect(await Bun.file(t.token).exists()).toBe(false);
+  });
+  test("is kept when 21ID only has a problem", async () => {
+    const t = await expired(() => new Response("oops", { status: 502 }));
+    expect(await run(["apps", "--json"], t.context)).toBe(1);
+    expect(failure(t.out)).toBe("refresh_failed");
+    expect(await Bun.file(t.token).exists()).toBe(true);
+  });
+});
+
+describe("what a login may do", () => {
+  function signIn(grant: Record<string, unknown>, api: () => Response = () => Response.json([])) {
+    const issuer = fakeIssuer([null], grant);
+    const t = testContext({ fetch: async (input, init) => (await issuer.handle(input, init)) ?? api() });
+    return { ...t, issuer };
+  }
+  const error = (out: string[]) => JSON.parse(out.at(-1)!).error;
+
+  test("warns at once when the permission to manage apps was not given", async () => {
+    const t = signIn({ scope: "openid profile" });
+    expect(await run(["login"], t.context)).toBe(0);
+    expect(t.err.join("\n")).toContain('"Manage your apps"');
+  });
+  test("says nothing when it was given", async () => {
+    const t = signIn({ scope: "openid profile apps:manage" });
+    await run(["login"], t.context);
+    expect(t.err.join("\n")).not.toContain("Manage your apps");
+  });
+  test.each([
+    ["web-app", { code: "insufficient_scope", detail: "Permission apps:manage is required" }],
+    ["deploy host", { error: { code: "insufficient_scope", message: "Permission apps:manage is required" } }],
+  ])("a 403 from %s names what to accept and does not sign in again", async (_, body) => {
+    const t = signIn({}, () => Response.json(body, { status: 403 }));
+    await run(["login"], t.context);
+    const calls = t.issuer.seen.length;
+    expect(await run(["apps", "--json"], t.context)).toBe(1);
+    expect(error(t.out).code).toBe("insufficient_scope");
+    expect(error(t.out).hint).toContain('"Manage your apps"');
+    expect(t.issuer.seen.length).toBe(calls);
+  });
+  test("without ongoing access the token is used until it expires, then a login is asked for", async () => {
+    const t = signIn({ refresh_token: undefined, expires_in: 20 });
+    await run(["login"], t.context);
+    expect(await run(["apps"], t.context)).toBe(0);
+    const file = join(t.env.TWENTYONE_CONFIG_DIR!, "token.json");
+    await Bun.write(file, JSON.stringify({ ...(await Bun.file(file).json()), expires_at: 0 }));
+    expect(await run(["apps", "--json"], t.context)).toBe(1);
+    expect(error(t.out)).toMatchObject({ code: "session_expired", message: "Your login expired" });
+  });
+});
+
+describe("logout", () => {
+  async function signedIn(grant: Record<string, unknown> = {}) {
+    const issuer = fakeIssuer([null], grant);
+    const revoked: string[] = [];
+    let down: (() => Response) | undefined;
+    const t = testContext({
+      fetch: async (input, init) => {
+        if (String(input).endsWith("/oauth2/revoke")) {
+          if (down) return down();
+          const form = new URLSearchParams(String(init?.body));
+          expect(form.get("client_id")).toBe("21id-cli");
+          revoked.push(form.get("token")!);
+          return new Response();
+        }
+        return (await issuer.handle(input, init)) ?? Response.json([]);
+      },
+    });
+    await run(["login"], t.context);
+    t.out.length = t.err.length = 0;
+    const file = join(t.env.TWENTYONE_CONFIG_DIR!, "token.json");
+    return { ...t, revoked, file, fail: (answer: () => Response) => (down = answer) };
+  }
+  const unreachable = () => {
+    throw new TypeError("Unable to connect");
+  };
+
+  test("revokes the refresh and the access token, then removes the file", async () => {
+    const t = await signedIn();
+    expect(await run(["logout", "--json"], t.context)).toBe(0);
+    expect(t.revoked).toEqual(["rt1", "at1"]);
+    expect(JSON.parse(t.out.at(-1)!)).toEqual({ loggedIn: false, revoked: true });
+    expect(await Bun.file(t.file).exists()).toBe(false);
+  });
+  test("revokes the access token of a login without ongoing access", async () => {
+    const t = await signedIn({ refresh_token: undefined });
+    expect(await run(["logout"], t.context)).toBe(0);
+    expect(t.revoked).toEqual(["at1"]);
+    expect(await Bun.file(t.file).exists()).toBe(false);
+  });
+  test("an expired login is signed out cleanly, even when 21ID is unreachable", async () => {
+    const t = await signedIn({ refresh_token: undefined, expires_in: -1 });
+    t.fail(unreachable);
+    expect(await run(["logout", "--json"], t.context)).toBe(0);
+    expect(JSON.parse(t.out.at(-1)!)).toEqual({ loggedIn: false, revoked: true });
+    expect(t.err).toEqual([]);
+    expect(await Bun.file(t.file).exists()).toBe(false);
+  });
+  test.each([
+    ["cannot be reached", unreachable],
+    ["fails", () => new Response("oops", { status: 503 })],
+  ])("when 21ID %s it says how long access may last, and still removes the file", async (_, answer) => {
+    const t = await signedIn({ refresh_token: undefined });
+    t.fail(answer);
+    expect(await run(["logout", "--json"], t.context)).toBe(0);
+    const data = JSON.parse(t.out.at(-1)!);
+    expect(data).toMatchObject({ loggedIn: false, revoked: false });
+    expect(Date.parse(data.validUntil) - Date.now()).toBeWithin(3_500_000, 3_601_000);
+    expect(t.err.join("\n")).toContain("for up to 60 more minutes");
+    expect(await Bun.file(t.file).exists()).toBe(false);
+  });
+  test("ongoing access that was not revoked may last 30 days", async () => {
+    const t = await signedIn();
+    t.fail(unreachable);
+    expect(await run(["logout", "--json"], t.context)).toBe(0);
+    expect(JSON.parse(t.out.at(-1)!)).toEqual({ loggedIn: false, revoked: false });
+    expect(t.err.join("\n")).toContain("30 days");
+    expect(t.err.join("\n")).toContain("End all sessions");
+    expect(await Bun.file(t.file).exists()).toBe(false);
+  });
+  test("with no login there is nothing to revoke", async () => {
+    const t = testContext({ fetch: async () => unreachable() });
+    expect(await run(["logout", "--json"], t.context)).toBe(0);
+    expect(JSON.parse(t.out.at(-1)!)).toEqual({ loggedIn: false, revoked: true });
+    expect(t.err).toEqual([]);
   });
 });

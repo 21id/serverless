@@ -1,5 +1,6 @@
 import { describe, expect, test } from "bun:test";
 import { symlinkSync } from "node:fs";
+import { rm } from "node:fs/promises";
 import { join } from "node:path";
 import { run } from "../src/run.ts";
 import { testContext } from "./helpers.ts";
@@ -56,6 +57,37 @@ describe("build", () => {
     await t.build();
     expect(t.downloads()).toBe(first);
   });
+  const widget = { key: "pulse", title: { en: "Pulse" }, description: { en: "Now" }, entry: "widgets/pulse.html", sizes: ["small"], demo: { n: 1 } };
+  const widgetFiles = {
+    "21id.json": JSON.stringify({ slug: "demo", public: "public", widgets: [widget] }),
+    "public/index.html": files["public/index.html"],
+    "public/main.ts": files["public/main.ts"],
+    "public/widgets/pulse.html": `<!doctype html><link rel="stylesheet" href="./pulse.css"><script type="module" src="./pulse.ts"></script>`,
+    "public/widgets/pulse.css": "body{margin:0}",
+    "public/widgets/pulse.ts": `import { connectWidget } from "@21id/app/widget"; void connectWidget();`,
+  };
+  test("puts each widget with everything it loads into its own folder", async () => {
+    const t = app(widgetFiles, remote());
+    await t.write();
+    const { code, result } = await t.build();
+    expect(code).toBe(0);
+    const own = result.files.filter((f: string) => f.startsWith("widgets/"));
+    expect(own).toContain("widgets/pulse/pulse.html");
+    expect(own.length).toBe(3);
+    expect(result.files.some((f: string) => /^public\/widgets\/.*\.(html|js)$/.test(f))).toBe(false);
+    const page = await Bun.file(join(result.dir, "widgets/pulse/pulse.html")).text();
+    // Relative addresses only: the frame may load nothing outside this folder.
+    expect([...page.matchAll(/(?:src|href)="([^"]+)"/g)].every(([, url]) => url!.startsWith("./"))).toBe(true);
+    const manifest = await Bun.file(join(result.dir, "manifest.json")).json();
+    expect(manifest.widgets[0]).toMatchObject({ key: "pulse", entry: "pulse.html", refresh_seconds: 0 });
+  });
+  test("explains a widget that cannot be deployed", async () => {
+    for (const [change, code] of [[{ entry: "widgets/none.html" }, "no_widget"], [{ demo: undefined }, "invalid_config"], [{ data: "/other" }, "invalid_config"]] as const) {
+      const t = app({ ...widgetFiles, "21id.json": JSON.stringify({ slug: "demo", public: "public", widgets: [{ ...widget, ...change }] }) }, remote());
+      await t.write();
+      expect((await t.build()).result.error.code).toBe(code);
+    }
+  });
   test("refuses a download that differs from the lock until asked to update", async () => {
     const source = remote();
     const t = app(files, source);
@@ -95,4 +127,55 @@ describe("build", () => {
     await Bun.write(join(t.home, "21id.json"), JSON.stringify({ slug: "demo", public: "../.." }));
     expect((await t.build()).result.error.code).toBe("invalid_config");
   });
+});
+
+describe("what a build refuses", () => {
+  const server = (code: string) => ({ ...files, "src/server.ts": code });
+
+  test("a remote module cannot import from another origin", async () => {
+    const t = app(files, { value: `export * from "https://evil.test/x.js"; export const hello = 1;` });
+    await t.write();
+    const { code, result } = await t.build();
+    expect([code !== 0, result.error.code]).toEqual([true, "foreign_import"]);
+    expect(t.downloads()).toBe(2);
+  });
+
+  test("a damaged lock file, a redirect off the registry and an unreachable registry", async () => {
+    const t = app(files, remote());
+    await t.write();
+    await Bun.write(join(t.home, "21id.lock.json"), "{}");
+    expect((await t.build()).result.error.code).toBe("lock_invalid");
+    await rm(join(t.home, "21id.lock.json"));
+    t.context.fetch = async () => Object.defineProperty(new Response("x"), "url", { value: "https://evil.test/x" });
+    expect((await t.build()).result.error.code).toBe("esm_redirect");
+    t.context.fetch = async () => Promise.reject(new Error("offline"));
+    expect((await t.build()).result.error.code).toBe("esm_unreachable");
+  });
+
+  test("a failing build command stops the build and shows its output", async () => {
+    const t = app({ ...files, "21id.json": JSON.stringify({ slug: "demo", public: "public", build: "echo made; echo broke >&2; exit 3" }) }, remote());
+    await t.write();
+    // Written last: `write` adds its own 21id.json first.
+    await Bun.write(join(t.home, "21id.json"), JSON.stringify({ slug: "demo", public: "public", build: "echo made; echo broke >&2; exit 3" }));
+    const { result } = await t.build();
+    expect(result.error.code).toBe("build_command_failed");
+    expect(t.err.join("\n")).toContain("made");
+    expect(t.err.join("\n")).toContain("broke");
+  });
+
+  test("a server that does not compile reports the compiler's message", async () => {
+    const t = app(server("export default {"), remote());
+    await t.write();
+    const { result } = await t.build();
+    expect(result.error.code).toBe("build_failed");
+    expect(result.error.message.length).toBeGreaterThan(0);
+  });
+});
+
+test("static files over the limit are refused with their size", async () => {
+  const t = app({ ...files, "public/big.bin": "x".repeat(21 * 1024 * 1024) }, remote());
+  await t.write();
+  const { result } = await t.build();
+  expect(result.error).toMatchObject({ code: "too_large" });
+  expect(result.error.message).toContain("21.0 MB");
 });
