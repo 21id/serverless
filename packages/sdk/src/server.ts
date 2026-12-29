@@ -73,6 +73,7 @@ async function fetchKeys(url: string, fetcher: FetchLike, maxAge: number): Promi
     const response = await fetcher(url);
     if (!response.ok) throw new Error();
     keys = ((await response.json()) as { keys: LaunchKey[] }).keys;
+    if (!Array.isArray(keys)) throw new Error();
   } catch {
     if (cached) return cached.keys;
     throw new LaunchError("keys_unavailable");

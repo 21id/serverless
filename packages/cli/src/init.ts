@@ -1,5 +1,6 @@
 import { readdir } from "node:fs/promises";
-import { basename, dirname, join } from "node:path";
+import { basename, join } from "node:path";
+import { sdkFiles, starterFiles } from "./assets.ts";
 import { CliError } from "./context.ts";
 import { CONFIG_FILE, SLUG } from "./project.ts";
 
@@ -80,30 +81,10 @@ export default {
 /** The SDK is not on npm yet: each project carries the copy that came with the CLI. */
 const VENDOR = "vendor/21id-app";
 
-async function sdkFiles(): Promise<Record<string, string>> {
-  const root = dirname(dirname(Bun.resolveSync("@21id/app/server", import.meta.dir)));
-  const files: Record<string, string> = {};
-  for (const path of ["package.json", ...new Bun.Glob("src/**/*.ts").scanSync(root)])
-    files[`${VENDOR}/${path}`] = await Bun.file(join(root, path)).text();
-  return files;
-}
-
 const toSlug = (name: string) => {
   const slug = name.toLowerCase().replace(/[^a-z0-9]+/g, "-").replace(/^-+|-+$/g, "").slice(0, 40).replace(/-+$/, "");
   return SLUG.test(slug) ? slug : "my-app";
 };
-
-/** The starter is the example app of the repository the CLI runs from. */
-const STARTER = join(import.meta.dir, "../../../examples/starter");
-/** Written by us for every project, or left over from running the example in place. */
-const GENERATED = /^(21id\.json|package\.json|\.gitignore)$|^(node_modules|\.21id)\/|^21id\.lock\.json$/;
-
-async function starterFiles(): Promise<Record<string, string>> {
-  const files: Record<string, string> = {};
-  for (const path of new Bun.Glob("**/*").scanSync(STARTER))
-    if (!GENERATED.test(path)) files[path] = await Bun.file(join(STARTER, path)).text();
-  return files;
-}
 
 /** Writes a small working app. Never overwrites a file. */
 export async function init(dir: string, options: { slug?: string; appId?: string; template?: string } = {}): Promise<string[]> {
@@ -122,7 +103,7 @@ export async function init(dir: string, options: { slug?: string; appId?: string
       ) + "\n",
     ".gitignore": "node_modules/\n.21id/\n.env\ntemp-*\n",
     ...(options.template ? await starterFiles() : { "public/index.html": INDEX, "public/main.ts": MAIN, "src/server.ts": SERVER }),
-    ...(await sdkFiles()),
+    ...Object.fromEntries(Object.entries(await sdkFiles()).map(([path, text]) => [`${VENDOR}/${path}`, text])),
   };
   const existing = await readdir(dir, { recursive: true }).catch(() => [] as string[]);
   const taken = Object.keys(files).filter((f) => existing.includes(f));

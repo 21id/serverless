@@ -23,15 +23,19 @@ export function serveStore(socket: string, store: AppStore) {
   });
 }
 
-if (import.meta.main) {
-  const store = new AppStore(process.env.DB_DIR || "/db");
-  const server = serveStore(process.env.SQL_SOCKET || "/run/21id/sql.sock", store);
+/** The service as the compose file runs it. A stop signal closes it, and the process ends on its own. */
+export function startStoreService(env: Record<string, string | undefined>) {
+  const store = new AppStore(env.DB_DIR || "/db");
+  const server = serveStore(env.SQL_SOCKET || "/run/21id/sql.sock", store);
+  const stop = () => {
+    process.off("SIGINT", stop);
+    process.off("SIGTERM", stop);
+    server.stop(true);
+    store.close();
+  };
+  process.on("SIGINT", stop);
+  process.on("SIGTERM", stop);
   console.log("21id databases ready");
-  for (const signal of ["SIGINT", "SIGTERM"] as const) {
-    process.on(signal, () => {
-      server.stop(true);
-      store.close();
-      process.exit(0);
-    });
-  }
 }
+
+if (import.meta.main) startStoreService(process.env);

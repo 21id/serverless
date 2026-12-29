@@ -1,7 +1,10 @@
 import { watch } from "node:fs";
+import { lstat, readdir } from "node:fs/promises";
 import { join, relative, sep } from "node:path";
 import { verifyLaunch } from "@21id/app/server";
 import { AppStore } from "@21id/host/store";
+import { serveWidget } from "@21id/host/widgets";
+import { COMPILED } from "./assets.ts";
 import { build } from "./build.ts";
 import { CliError, type Context } from "./context.ts";
 import type { Project } from "./project.ts";
@@ -33,12 +36,30 @@ async function localSecrets(dir: string): Promise<Record<string, string>> {
   return values;
 }
 
+/** What the build itself writes, and what never goes into it. */
+const UNWATCHED = /^(\.21id|\.git|node_modules|dist|data)([/\\]|$)|^21id\.lock\.json$/;
+
+/** Name, size and change time of every watched file. */
+async function snapshot(dir: string, prefix = ""): Promise<string> {
+  let seen = "";
+  for (const entry of await readdir(join(dir, prefix), { withFileTypes: true }).catch(() => [])) {
+    const path = prefix ? `${prefix}/${entry.name}` : entry.name;
+    if (UNWATCHED.test(path)) continue;
+    if (entry.isDirectory()) seen += await snapshot(dir, path);
+    else {
+      const stat = await lstat(join(dir, path)).catch(() => null);
+      if (stat) seen += `${path}\0${stat.size}\0${stat.mtimeMs}\n`;
+    }
+  }
+  return seen;
+}
+
 const shell = (appUrl: string, name: string) => `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>21ID dev: ${name}</title>
 <style>:root{color-scheme:light dark}html,body{margin:0;height:100%;font:14px system-ui}body{display:flex;flex-direction:column}
 header{display:flex;gap:12px;align-items:center;padding:8px 12px;border-bottom:1px solid #8884}
-header button{font:inherit}iframe{flex:1;border:0;width:100%}pre{margin:0;padding:12px;color:#c00;white-space:pre-wrap}</style></head>
+header button{font:inherit}iframe{flex:1;border:0;width:100%}pre{margin:0;padding:12px;color:light-dark(#8f1f33,#ffc1c9);white-space:pre-wrap}</style></head>
 <body><header><button id="close" title="Close">(x)</button><strong>${name}</strong><span>local dev, fake student</span></header>
 <pre id="error" hidden></pre>
 <iframe id="app" src="${appUrl}" sandbox="allow-scripts allow-same-origin allow-forms allow-popups" allow="" referrerpolicy="no-referrer"></iframe>
@@ -62,6 +83,46 @@ new EventSource("/__dev/events").onmessage = (event) => {
 };
 </script></body></html>`;
 
+/** The main screen in miniature: every widget in each size, with demo data or your server's. */
+const widgetPage = (appUrl: string, widgets: { key: string; title: { en: string }; sizes: string[]; refresh_seconds: number; data?: string; demo: unknown }[]) => `<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><title>21ID dev: widgets</title>
+<style>:root{color-scheme:light dark}body{font:14px system-ui;margin:16px}main{display:grid;grid-template-columns:repeat(auto-fill,170px);grid-auto-rows:170px;gap:16px;margin-top:16px}
+section{border:1px solid #8886;border-radius:16px;overflow:hidden;position:relative}.wide,.large{grid-column:span 2}.large{grid-row:span 2}iframe{border:0;width:100%;height:100%}
+output{position:absolute;right:8px;bottom:4px;font-size:11px;opacity:.7}</style></head>
+<body><a href="/">App</a> <label><input type="checkbox" id="live"> Data from my server</label> <label><input type="checkbox" id="dark"> Dark</label><main></main>
+<script type="application/json" id="widgets">${JSON.stringify(widgets).replaceAll("<", "\\u003c")}</script>
+<script>
+const widgets = JSON.parse(document.getElementById("widgets").textContent), live = document.getElementById("live"), dark = document.getElementById("dark");
+function show(widget, size) {
+  const box = document.createElement("section"), frame = document.createElement("iframe"), status = document.createElement("output");
+  box.className = size; frame.title = widget.title.en; frame.setAttribute("sandbox", "allow-scripts"); frame.setAttribute("allow", "");
+  let port, timer;
+  const load = async () => {
+    if (!live.checked || !widget.data) return port.postMessage({ type: "21id:widget-data", data: widget.demo, at: new Date().toISOString() });
+    const answer = await (await fetch("/__dev/widget-data?key=" + widget.key)).json();
+    port.postMessage(answer.error ? { type: "21id:widget-error", code: answer.error } : { type: "21id:widget-data", ...answer });
+    status.textContent = answer.error || new Date().toLocaleTimeString();
+  };
+  addEventListener("message", (event) => {
+    if (event.source !== frame.contentWindow || event.origin !== "null") return;
+    if (event.data?.type === "21id:widget-unsupported") status.textContent = "This browser cannot run widgets. Use a current Chrome or Edge, or Safari.";
+    if (event.data?.type === "21id:widget-gone") { port?.close(); clearInterval(timer); status.textContent = "The widget left its page"; }
+    if (event.data?.type !== "21id:widget-ready" || port) return;
+    const channel = new MessageChannel(); port = channel.port1;
+    port.onmessage = ({ data }) => { if (data?.type === "21id:widget-refresh") void load(); if (data?.type === "21id:widget-open") status.textContent = "open " + (data.path || "/"); };
+    frame.contentWindow.postMessage({ type: "21id:widget-port" }, "*", [channel.port2]);
+    port.postMessage({ type: "21id:widget-init", size, theme: dark.checked ? "dark" : "light", lang: "en", demo: !live.checked });
+    void load();
+    if (widget.refresh_seconds) timer = setInterval(load, widget.refresh_seconds * 1000);
+  });
+  frame.src = ${JSON.stringify(appUrl)} + "/_21id/widget/1/" + widget.key;
+  box.append(frame, status); document.querySelector("main").append(box);
+}
+const all = () => { document.querySelector("main").replaceChildren(); for (const w of widgets) for (const size of w.sizes) show(w, size); };
+live.onchange = dark.onchange = all; all();
+new EventSource("/__dev/events").onmessage = () => location.reload();
+</script></body></html>`;
+
 /**
  * The hosted platform on your computer: a portal page that launches the app,
  * the app's static files and server, and a runtime with the real store and fake 21ID answers.
@@ -74,7 +135,7 @@ export async function startDev(
   const { config, dir } = project;
   const appId = config.appId ?? DEV_APP_ID;
   const scopes = config.scopes ?? [];
-  const store = new AppStore(join(dir, ".21id", "dev"));
+  const store = new AppStore(join(dir, ".21id", "dev"), COMPILED ? { script: "__sql-process" } : {});
   const keys = (await crypto.subtle.generateKey({ name: "Ed25519" }, true, ["sign", "verify"])) as CryptoKeyPair;
   const jwk = { ...(await crypto.subtle.exportKey("jwk", keys.publicKey)), kid: "dev" };
   const rpcToken = token();
@@ -135,7 +196,8 @@ export async function startDev(
     child?.kill();
     childUrl = undefined;
     const ready = Promise.withResolvers<number>();
-    const next = Bun.spawn([process.execPath, "--no-env-file", join(import.meta.dir, "dev-runner.ts"), serverPath, appId], {
+    const runner = COMPILED ? ["__dev-runner"] : ["--no-env-file", "--no-install", join(import.meta.dir, "dev-runner.ts")];
+    const next = Bun.spawn([process.execPath, ...runner, serverPath, appId], {
       cwd: join(dir, ".21id", "out"),
       env: {
         PATH: context.env.PATH,
@@ -164,6 +226,9 @@ export async function startDev(
     maxRequestBodySize: 1024 * 1024,
     async fetch(request) {
       const url = new URL(request.url);
+      if (url.pathname.startsWith("/_21id/")) {
+        return serveWidget(request, url.pathname, url.host, { ancestors: [portalUrl], version: () => join(dir, ".21id", "out") }, false);
+      }
       if (url.pathname.startsWith("/api/")) {
         if (!childUrl) return new Response("The app server is not running", { status: 503 });
         const headers = new Headers(request.headers);
@@ -206,6 +271,21 @@ export async function startDev(
       // Refuse other host names: a website must not reach the dev portal by DNS rebinding.
       if (url.origin !== portalUrl) return new Response(null, { status: 403 });
       if (url.pathname === "/") return new Response(shell(appUrl, config.slug), { headers: { "content-type": "text/html; charset=utf-8" } });
+      if (url.pathname === "/widgets") return new Response(widgetPage(appUrl, (config.widgets ?? []) as any), { headers: { "content-type": "text/html; charset=utf-8" } });
+      if (url.pathname === "/__dev/widget-data") {
+        const widget = config.widgets?.find((w) => w.key === url.searchParams.get("key"));
+        if (!widget?.data || !childUrl) return Response.json({ error: "widget_backend_failed" });
+        const session = `21mini_${token()}`;
+        sessions.add(session);
+        try {
+          const response = await fetch(childUrl + widget.data, { headers: { authorization: `Bearer ${session}`, "x-21id-widget": widget.key }, redirect: "manual", signal: AbortSignal.timeout(5000) });
+          return Response.json(response.status === 200 ? { data: await response.json(), at: new Date().toISOString() } : { error: "widget_backend_failed" });
+        } catch {
+          return Response.json({ error: "widget_backend_failed" });
+        } finally {
+          sessions.delete(session);
+        }
+      }
       if (url.pathname === "/__dev/launch") return Response.json({ data: await launchData() });
       if (url.pathname === "/__dev/events") {
         let own: ReadableStreamDefaultController;
@@ -231,9 +311,14 @@ export async function startDev(
   };
 
   let building = Promise.resolve();
-  const rebuild = () =>
+  let built = "";
+  /** `force` is false for watcher events, which also fire for changes made before it started (macOS). */
+  const queue = (force: boolean) =>
     (building = building.then(async () => {
       try {
+        const current = await snapshot(dir);
+        if (!force && current === built) return;
+        built = current;
         const result = await build(context, project);
         if (config.server) await startChild(join(result.dir, "server.js"));
         notify();
@@ -243,6 +328,7 @@ export async function startDev(
         notify(message);
       }
     }));
+  const rebuild = () => queue(true);
 
   const closed = Promise.withResolvers<void>();
   let timer: ReturnType<typeof setTimeout> | undefined;
@@ -250,11 +336,9 @@ export async function startDev(
     options.watch === false
       ? undefined
       : watch(dir, { recursive: true }, (_, name) => {
-          const path = relative(dir, join(dir, String(name)));
-          // Skip what the build itself writes.
-          if (/^(\.21id|\.git|node_modules|dist|data)([/\\]|$)/.test(path) || path === "21id.lock.json") return;
+          if (UNWATCHED.test(relative(dir, join(dir, String(name))))) return;
           clearTimeout(timer);
-          timer = setTimeout(rebuild, 150);
+          timer = setTimeout(queue, 150, false);
         });
 
   const stop = async () => {

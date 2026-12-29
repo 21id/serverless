@@ -1,5 +1,6 @@
 import { cp, mkdir, readdir, rm, stat } from "node:fs/promises";
-import { dirname, join, relative } from "node:path";
+import { basename, dirname, join, relative } from "node:path";
+import { sdkFiles } from "./assets.ts";
 import { CliError, endpoints, type Context } from "./context.ts";
 import { EsmLock } from "./esm.ts";
 import { inside, type Project } from "./project.ts";
@@ -21,11 +22,29 @@ export interface BuildResult {
   serverBytes: number;
 }
 
-const HERE = import.meta.dir;
+/**
+ * The SDK file behind an `@21id/app/*` import: installed, vendored by `init`, else the CLI's own copy.
+ * Never `Bun.resolveSync` here: without node_modules it downloads the name from npm, where it is not ours.
+ */
+async function findSdk(dir: string, path: string): Promise<string> {
+  const file = `src/${path.slice("@21id/app/".length)}.ts`;
+  const roots: string[] = [];
+  for (let at = dir; ; at = dirname(at)) {
+    roots.push(join(at, "node_modules/@21id/app"));
+    if (dirname(at) === at) break;
+  }
+  roots.push(join(dir, "vendor/21id-app"));
+  for (const root of roots) if (await Bun.file(join(root, file)).exists()) return join(root, file);
+  const own = join(dir, ".21id", "sdk");
+  for (const [name, text] of Object.entries(await sdkFiles())) await Bun.write(join(own, name), text);
+  if (!(await Bun.file(join(own, file)).exists())) throw new CliError("build_failed", `"${path}" is not part of the SDK`);
+  return join(own, file);
+}
 
 /** Resolution rules: relative files, pinned esm.sh URLs and the SDK. */
 function plugin(project: Project, lock: EsmLock, fail: (error: unknown) => never): Bun.BunPlugin {
   const origin = lock.origin;
+  const sdk = new Map<string, Promise<string>>();
   return {
     name: "21id",
     setup(build) {
@@ -45,11 +64,9 @@ function plugin(project: Project, lock: EsmLock, fail: (error: unknown) => never
           fail(new CliError("foreign_import", `"${path}": only ${origin} imports are supported`));
         }
         if (path === "@21id/app" || path.startsWith("@21id/app/")) {
-          try {
-            return { path: Bun.resolveSync(path, project.dir) };
-          } catch {
-            return { path: Bun.resolveSync(path, HERE) };
-          }
+          let found = sdk.get(path);
+          if (!found) sdk.set(path, (found = findSdk(project.dir, path)));
+          return found.then((file) => ({ path: file }), fail);
         }
         if (/^(node|bun):/.test(path)) return { path, external: true };
         if (/^[./]/.test(path) || path === importer) return undefined;
@@ -136,7 +153,7 @@ async function runCommand(context: Context, command: string, cwd: string): Promi
   if (code !== 0) throw new CliError("build_command_failed", `\`${command}\` exited with ${code}`);
 }
 
-/** Produces `.21id/out`: manifest.json, public/** and server.js, exactly what gets uploaded. */
+/** Produces `.21id/out`: manifest.json, public/**, widgets/** and server.js, exactly what gets uploaded. */
 export async function build(context: Context, project: Project, options: { updateLock?: boolean } = {}): Promise<BuildResult> {
   const { config, dir } = project;
   const out = join(dir, ".21id", "out");
@@ -150,7 +167,8 @@ export async function build(context: Context, project: Project, options: { updat
     throw new CliError("no_public", `The static folder "${config.public}" does not exist`);
 
   const assets = await walk(source);
-  const pages = config.build ? [] : assets.filter((path) => path.endsWith(".html"));
+  const widgets = config.widgets ?? [];
+  const pages = config.build ? [] : assets.filter((path) => path.endsWith(".html") && !widgets.some((w) => w.entry === path));
   if (pages.length)
     await bundle(
       project,
@@ -166,6 +184,16 @@ export async function build(context: Context, project: Project, options: { updat
     await cp(join(source, path), to, { force: false });
   }
 
+  // Each widget gets a folder of its own: its frame can load nothing else, and changing the
+  // rest of the app needs no new review.
+  for (const widget of widgets) {
+    if (!assets.includes(widget.entry)) throw new CliError("no_widget", `Widget "${widget.key}": ${config.public}/${widget.entry} does not exist`);
+    const page = join(source, widget.entry);
+    const folder = join(out, "widgets", widget.key);
+    if (config.build) await cp(dirname(page), folder, { recursive: true });
+    else await bundle(project, lock, { entrypoints: [page], root: dirname(page), outdir: folder, publicPath: "./" }, "browser");
+  }
+
   if (config.server) {
     const entry = inside(dir, config.server);
     if (!(await Bun.file(entry).exists())) throw new CliError("no_server", `The server file "${config.server}" does not exist`);
@@ -175,16 +203,21 @@ export async function build(context: Context, project: Project, options: { updat
   }
   await lock.save();
 
-  const manifest = { appId: config.appId, schedules: config.schedules };
+  const manifest = {
+    appId: config.appId,
+    schedules: config.schedules,
+    widgets: widgets.length ? widgets.map((widget) => ({ ...widget, entry: basename(widget.entry) })) : undefined,
+  };
   await Bun.write(join(out, "manifest.json"), JSON.stringify(manifest));
 
   const files: ArchiveFile[] = [];
   let staticBytes = 0;
   let serverBytes = 0;
-  const published = await walk(join(out, "public"));
-  for (const path of ["manifest.json", ...published.map((p) => `public/${p}`), ...(config.server ? ["server.js"] : [])]) {
+  const published = (await walk(join(out, "public"))).map((p) => `public/${p}`);
+  if (widgets.length) published.push(...(await walk(join(out, "widgets"))).map((p) => `widgets/${p}`));
+  for (const path of ["manifest.json", ...published, ...(config.server ? ["server.js"] : [])]) {
     const data = await Bun.file(join(out, path)).bytes();
-    if (path.startsWith("public/")) staticBytes += data.length;
+    if (/^(public|widgets)\//.test(path)) staticBytes += data.length;
     if (path === "server.js") serverBytes = data.length;
     files.push({ path, data });
   }

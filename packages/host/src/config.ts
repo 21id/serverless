@@ -71,6 +71,7 @@ export async function hostConfig(env: Env, resolve = async (host: string) => (aw
     docsOrigin,
     appsDomain: env.APPS_DOMAIN || "21app.uz",
     deployHost: env.DEPLOY_HOST || undefined,
+    directorySlug: env.DIRECTORY_SLUG || undefined,
     maxRunning: Number(env.MAX_RUNNING) || 5,
     egressBlock,
   };

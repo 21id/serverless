@@ -6,6 +6,7 @@ import { parseCron, type Cron } from "./cron.ts";
 import { RpcError } from "./errors.ts";
 import { appDir } from "./store.ts";
 import { readArchive, safePath, tarGz } from "./tar.ts";
+import { checkWidgetFiles, parseWidgets, widgetHash, type Widget } from "./widgets.ts";
 
 const KEEP_VERSIONS = 5;
 const SECRET_NAME = /^(?!TWENTYONE_|BUN_|NODE_|LD_)(?!(?:[A-Z0-9_]*_PROXY|PATH|HOME)$)[A-Z][A-Z0-9_]{0,63}$/;
@@ -90,11 +91,15 @@ export class Releases {
     return readJson<State>(this.#path(appId, "state.json"), { active: null, last: 0, versions: [] });
   }
 
-  deploy(appId: string, archive: Uint8Array, by: string): Version {
+  /**
+   * `pinned` names versions that must stay; undefined means it is not known, so all stay.
+   * An `external` app has its server elsewhere and brings widgets only.
+   */
+  deploy(appId: string, archive: Uint8Array, by: string, options: { pinned?: number[]; external?: boolean } = {}): { version: Version; widgets: (Widget & { hash: string })[] } {
     const files = readArchive(archive);
     const raw = files.get("manifest.json");
     if (!raw) throw new RpcError(422, "invalid_manifest", "manifest.json is missing");
-    let manifest: { appId?: unknown; schedules?: unknown };
+    let manifest: { appId?: unknown; schedules?: unknown; widgets?: unknown };
     try {
       manifest = JSON.parse(Buffer.from(raw).toString("utf8"));
     } catch {
@@ -103,6 +108,15 @@ export class Releases {
     if (manifest?.appId !== appId) throw new RpcError(422, "invalid_manifest", "manifest.json names another application");
     const schedules = parseSchedules(manifest);
     if (schedules.length && !files.has("server.js")) throw new RpcError(422, "invalid_manifest", "Schedules need a server");
+
+    const widgets = parseWidgets(manifest);
+    if (options.external && files.has("server.js")) throw new RpcError(422, "invalid_manifest", "This app runs elsewhere: deploy widgets without a server");
+    for (const widget of widgets) {
+      if (!files.has(`widgets/${widget.key}/${widget.entry}`)) throw new RpcError(422, "invalid_manifest", `Widget "${widget.key}": the file ${widget.entry} is missing`);
+      if (widget.data && !options.external && !files.has("server.js")) throw new RpcError(422, "invalid_manifest", `Widget "${widget.key}": data needs a server`);
+    }
+
+    checkWidgetFiles(widgets, files);
 
     const state = this.state(appId);
     const version = state.last + 1;
@@ -124,13 +138,15 @@ export class Releases {
     };
     state.last = state.active = version;
     state.versions.push(entry);
-    while (state.versions.length > KEEP_VERSIONS) {
-      const old = state.versions.shift()!;
+    const { pinned } = options;
+    const free = pinned ? state.versions.filter((v) => !pinned.includes(v.version)) : [];
+    for (const old of free.slice(0, -KEEP_VERSIONS)) {
+      state.versions.splice(state.versions.indexOf(old), 1);
       rmSync(this.#path(appId, "versions", String(old.version)), { recursive: true, force: true });
     }
     writeJson(this.#path(appId, "state.json"), state);
     this.#schedules.set(appId, schedules);
-    return entry;
+    return { version: entry, widgets: widgets.map((widget) => ({ ...widget, hash: widgetHash(widget, files) })) };
   }
 
   rollback(appId: string, version?: number): number {
@@ -150,6 +166,11 @@ export class Releases {
   activeDir(appId: string): string | null {
     const { active } = this.state(appId);
     return active === null ? null : this.#path(appId, "versions", String(active));
+  }
+
+  /** Directory of a kept version, or null. */
+  versionDir(appId: string, version: number): string | null {
+    return this.state(appId).versions.some((v) => v.version === version) ? this.#path(appId, "versions", String(version)) : null;
   }
 
   // The files of a kept version that its owner may read: source/** and public/**.

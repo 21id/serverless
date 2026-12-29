@@ -26,30 +26,31 @@ export function traefikConfig(names: unknown[], protectedZones: string[]) {
   };
 }
 
-if (import.meta.main) {
-  const env = process.env;
+/** One round: asks the host for the verified domains and rewrites the file when they changed. */
+export async function syncDomains(env: Record<string, string | undefined>, last: string): Promise<string> {
   const zones = ["21id.uz", env.APPS_DOMAIN || "21app.uz", ...(env.PROTECTED_ZONES ?? "").split(",").filter(Boolean)];
   const out = env.OUT_DIR || "/out";
-  let last = "";
-  for (;;) {
-    try {
-      const response = await fetch(new URL("/internal/domains", env.HOSTING_URL || "http://21id-host:8080"), {
-        headers: { authorization: `Bearer ${env.HOST_INTERNAL_TOKEN}` },
-        redirect: "error",
-        signal: AbortSignal.timeout(10_000),
-        proxy: "",
-      });
-      if (!response.ok) throw new Error(`host answered ${response.status}`);
-      // JSON is valid YAML, which is what Traefik reads.
-      const next = JSON.stringify(traefikConfig(((await response.json()) as { items: unknown[] }).items, zones), null, 2);
-      if (next !== last) {
-        writeFileSync(join(out, "21id-custom-domains.tmp"), next);
-        renameSync(join(out, "21id-custom-domains.tmp"), join(out, "21id-custom-domains.yml"));
-        last = next;
-      }
-    } catch (error) {
-      console.error("custom domains:", (error as Error).message);
+  try {
+    const response = await fetch(new URL("/internal/domains", env.HOSTING_URL || "http://21id-host:8080"), {
+      headers: { authorization: `Bearer ${env.HOST_INTERNAL_TOKEN}` },
+      redirect: "error",
+      signal: AbortSignal.timeout(10_000),
+      proxy: "",
+    });
+    if (!response.ok) throw new Error(`host answered ${response.status}`);
+    // JSON is valid YAML, which is what Traefik reads.
+    const next = JSON.stringify(traefikConfig(((await response.json()) as { items: unknown[] }).items, zones), null, 2);
+    if (next !== last) {
+      writeFileSync(join(out, "21id-custom-domains.tmp"), next);
+      renameSync(join(out, "21id-custom-domains.tmp"), join(out, "21id-custom-domains.yml"));
     }
-    await Bun.sleep(30_000);
+    return next;
+  } catch (error) {
+    console.error("custom domains:", (error as Error).message);
+    return last;
   }
+}
+
+if (import.meta.main) {
+  for (let last = ""; ; await Bun.sleep(30_000)) last = await syncDomains(process.env, last);
 }

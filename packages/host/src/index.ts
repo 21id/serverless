@@ -11,6 +11,7 @@ import { AppStore, type Store } from "./store.ts";
 import { Supervisor, type Runner } from "./supervisor.ts";
 import { ARCHIVE_LIMITS } from "./tar.ts";
 import { webAppClient, type HostedApp, type WebApp } from "./webapp.ts";
+import { isDataPath, serveWidget, WIDGET_DATA_BYTES } from "./widgets.ts";
 
 export type { Runner } from "./supervisor.ts";
 export type { HostedApp, WebApp } from "./webapp.ts";
@@ -34,12 +35,17 @@ export interface HostOptions {
   /** The only web origin whose pages may call the deploy API (the docs studio). */
   docsOrigin?: string;
   deployHost?: string;
+  /** Short name of our own app that answers on the apps domain itself. */
+  directorySlug?: string;
   /** Where containers reach the internal and proxy listeners. */
   containerHost?: string;
   listen?: { public?: number; internal?: number; proxy?: number; hostname?: string };
   maxRunning?: number;
   idleMs?: number;
   apiTimeoutMs?: number;
+  widgetTimeoutMs?: number;
+  /** Extra certificate authority for external backends; tests only. */
+  externalCa?: string;
   dbTimeoutMs?: number;
   requestsPerMinute?: number;
   rpcPerMinute?: number;
@@ -67,6 +73,12 @@ export async function startHost(options: HostOptions) {
   const hostname = options.listen?.hostname ?? "0.0.0.0";
   const now = options.now ?? Date.now;
   const docsOrigin = options.docsOrigin ?? DOCS_ORIGIN;
+  // The portal itself also runs inside Telegram, and every page above the frame is checked.
+  const widgetAncestors = [
+    options.portalOrigin ?? PORTAL_ORIGIN,
+    `https://${appsDomain}`,
+    ...["web", "webk", "webz"].map((name) => `https://${name}.telegram.org`),
+  ];
   const pageHeaders = staticHeaders(options.portalOrigin ?? PORTAL_ORIGIN);
   const web = webAppClient(options.webApp, options.runtimeToken);
   const releases = new Releases(options.dataDir, options.secretKey);
@@ -108,6 +120,10 @@ export async function startHost(options: HostOptions) {
     // Our own names are assigned last so a custom domain can never shadow them.
     for (const app of items) nextNames.set(`${app.slug}.${appsDomain}`, app.id);
     nextNames.delete(deployHost);
+    const directory = options.directorySlug && nextNames.get(`${options.directorySlug}.${appsDomain}`);
+    // Never from a custom domain: only our configuration gives the apex away.
+    if (directory) nextNames.set(appsDomain, directory);
+    else nextNames.delete(appsDomain);
     for (const [id, app] of apps) {
       const next = nextApps.get(id);
       if (app.status !== "suspended" && (!next || next.status === "suspended")) void supervisor.stop(id);
@@ -211,6 +227,67 @@ export async function startHost(options: HostOptions) {
     } finally {
       own();
       total();
+    }
+  }
+
+  // One-time proxy passwords of calls to external backends, so the egress guard counts them for the app.
+  const callers = new Map<string, string>();
+
+  /** Data of one widget from the app's own server, with what web-app allows it and nothing else. */
+  async function widgetData(app: HostedApp, body: Record<string, unknown>): Promise<unknown> {
+    const { key, path, authorization, lang } = body;
+    if (!isDataPath(path) || typeof key !== "string" || typeof authorization !== "string" || typeof lang !== "string") {
+      throw new RpcError(422, "invalid_params", "Send key, path, authorization and lang");
+    }
+    const busy = new RpcError(503, "busy", "The app is busy", { retry_after: 2 });
+    const own = hold(`widget ${app.id}`, 4);
+    if (!own) throw busy;
+    const total = hold("widget", 12);
+    if (!total) {
+      own();
+      throw busy;
+    }
+    const failed = new RpcError(502, "widget_backend_failed", "The widget's server did not answer with data");
+    const headers = new Headers({ accept: "application/json", "accept-language": lang, authorization, "x-21id-widget": key });
+    const timeout = options.widgetTimeoutMs ?? 5_000;
+    try {
+      const response = app.external
+        ? await external(app, path, headers, timeout)
+        : await (headers.set("host", `${app.slug}.${appsDomain}`), invoke(app, path, { method: "GET", headers }, timeout));
+      if (response.status !== 200) throw failed;
+      const text = Buffer.from(await readLimited(response, WIDGET_DATA_BYTES)).toString("utf8");
+      return JSON.parse(text);
+    } catch (error) {
+      if ((error as Error).name === "TimeoutError" || (error instanceof RpcError && error.code === "timeout")) {
+        throw new RpcError(504, "widget_backend_timeout", "The widget's server did not answer in time");
+      }
+      if (error instanceof RpcError && error.code === "busy") throw error;
+      throw failed;
+    } finally {
+      own();
+      total();
+    }
+  }
+
+  /** An app that runs elsewhere, reached through our own egress proxy: it refuses private addresses. */
+  async function external(app: HostedApp, path: string, headers: Headers, timeout: number): Promise<Response> {
+    const origin = URL.canParse(app.external!) ? new URL(app.external!) : undefined;
+    if (!origin || origin.protocol !== "https:" || origin.port || origin.username || origin.password) {
+      throw new RpcError(502, "widget_backend_failed", "The app has no usable address");
+    }
+    const token = crypto.randomUUID();
+    callers.set(token, app.id);
+    try {
+      return await fetch(new URL(path, origin), {
+        headers,
+        redirect: "manual",
+        keepalive: false,
+        signal: AbortSignal.timeout(timeout),
+        proxy: `http://app:${token}@127.0.0.1:${ports.proxy}`,
+        ...(options.externalCa && { tls: { ca: options.externalCa } }),
+      });
+    } finally {
+      callers.delete(token);
     }
   }
 
@@ -323,12 +400,20 @@ export async function startHost(options: HostOptions) {
       if (used > (options.ownerBytes ?? 500 * 1024 * 1024)) {
         throw new RpcError(413, "quota_exceeded", "Your applications use all the disk space allowed to one owner");
       }
-      const version = releases.deploy(appId, await readLimited(request, ARCHIVE_LIMITS.archive), userId);
+      const archive = await readLimited(request, ARCHIVE_LIMITS.archive);
+      // Asked right before versions are removed: a widget approved a second ago is pinned too.
+      const known = await refresh().then(() => apps.get(appId), () => undefined);
+      const external = Boolean((known ?? apps.get(appId))?.external);
+      const { version, widgets } = releases.deploy(appId, archive, userId, { pinned: known && (known.pinned_deployments ?? []), external });
       await supervisor.stop(appId);
+      const unregistered = await web.widgets({ app_id: appId, deployment: version.version, widgets }).then(
+        () => undefined,
+        (error: Error) => error.message,
+      );
       await refresh().catch(() => {});
       const slug = apps.get(appId)?.slug;
       return Response.json(
-        { version: version.version, created_at: version.created_at, size: version.size, active: true, url: slug ? `https://${slug}.${appsDomain}/` : null },
+        { version: version.version, created_at: version.created_at, size: version.size, active: true, url: slug && !external ? `https://${slug}.${appsDomain}/` : null, widgets: widgets.map((w) => w.key), ...(widgets.length && unregistered && { widgets_error: unregistered }) },
         { status: 201 },
       );
     } finally {
@@ -394,6 +479,14 @@ export async function startHost(options: HostOptions) {
       await started();
       return Response.json({ items: [...names.keys()].filter((n) => n !== appsDomain && !n.endsWith(`.${appsDomain}`)) });
     }
+    const widget = /^\/internal\/apps\/([0-9a-f-]{36})\/widget$/.exec(url.pathname);
+    if (widget && request.method === "POST") {
+      requireToken(options.internalToken, "Internal");
+      await started();
+      const app = apps.get(widget[1]!);
+      if (!app || app.status === "suspended") throw new RpcError(404, "not_found", "Unknown application");
+      return Response.json({ data: await widgetData(app, await readJsonBody(request, 16_384)) });
+    }
     const owner = /^\/internal\/apps\/([0-9a-f-]{36})\/(deployments|rollback|logs|usage)$/.exec(url.pathname);
     if (!owner) return;
     requireToken(options.internalToken, "Internal");
@@ -454,7 +547,19 @@ export async function startHost(options: HostOptions) {
       throw new RpcError(503, "starting", "The service is starting", { retry_after: 2 });
     }
     const app = lookup(host);
-    if (!app || url.pathname === "/_21id" || url.pathname.startsWith("/_21id/")) return new Response("Not found", { status: 404 });
+    if (!app) return new Response("Not found", { status: 404 });
+    if (url.pathname === "/_21id" || url.pathname.startsWith("/_21id/")) {
+      return serveWidget(request, url.pathname, (request.headers.get("host") ?? "").toLowerCase(), {
+        ancestors: widgetAncestors,
+        version(version, token) {
+          const allowed = token
+            ? Boolean(previewExpiry(options.runtimeToken, `${app.id}|widget`, token, now()))
+            : app.widget_deployments?.includes(version);
+          return allowed ? releases.versionDir(app.id, version) : null;
+        },
+      });
+    }
+    if (app.external) return new Response("Not found", { status: 404 });
     if (!app.listed) {
       const refused = preview(app, request, url);
       if (refused) return refused;
@@ -548,7 +653,7 @@ export async function startHost(options: HostOptions) {
     {
       ...options.egress,
       blocked: blockList(options.egressBlock ?? []),
-      authenticate: (token) => supervisor.appOf(token),
+      authenticate: (token) => supervisor.appOf(token) ?? callers.get(token),
       log: (appId, host, allowed) => releases.log(appId, "egress", `${allowed ? "" : "blocked "}${host}`),
     },
     { port: options.listen?.proxy ?? 3128, hostname },

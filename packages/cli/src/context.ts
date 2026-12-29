@@ -1,3 +1,5 @@
+import type { Terminal } from "./ui.ts";
+
 export type FetchLike = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
 
 /** Everything the CLI touches outside the project, replaceable in tests. */
@@ -13,6 +15,10 @@ export interface Context {
   /** False in scripts: never wait for a person. */
   interactive: boolean;
   json: boolean;
+  /** Set when stdin, stdout and stderr are all a terminal. */
+  terminal?: Terminal;
+  /** Says what is being waited for; shows nothing in scripts. */
+  progress(label: string): void;
 }
 
 export class CliError extends Error {
@@ -45,6 +51,8 @@ export const defaultContext = (): Context => ({
   readStdin: () => Bun.stdin.text(),
   interactive: process.stdin.isTTY === true,
   json: false,
+  terminal: process.stdin.isTTY && process.stdout.isTTY && process.stderr.isTTY ? { input: process.stdin, output: process.stdout } : undefined,
+  progress: () => {},
 });
 
 /** Where the token is used. Only `21id login` flags change them, never the environment or a project file. */

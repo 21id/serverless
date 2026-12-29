@@ -1,0 +1,18 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Campus pulse</title>
+    <link rel="stylesheet" href="./pulse.css" />
+  </head>
+  <body>
+    <main id="pulse" aria-live="polite">
+      <p id="campus"></p>
+      <strong id="today">…</strong>
+      <div id="hours" aria-hidden="true"></div>
+      <button id="open" type="button"></button>
+    </main>
+    <script type="module" src="./pulse.ts"></script>
+  </body>
+</html>

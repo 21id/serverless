@@ -1,0 +1,26 @@
+{
+  "slug": "campus-pulse",
+  "public": "public",
+  "server": "src/server.ts",
+  "scopes": ["openid"],
+  "widgets": [
+    {
+      "key": "pulse",
+      "title": { "en": "Campus pulse", "ru": "Пульс кампуса", "uz": "Kampus pulsi", "uz_new": "Kampus pulsi", "tg": "Набзи кампус" },
+      "description": {
+        "en": "How many people checked in today",
+        "ru": "Сколько людей отметилось сегодня",
+        "uz": "Bugun nechta odam belgilandi",
+        "uz_new": "Bugun neçta odam belgilandi",
+        "tg": "Имрӯз чанд нафар қайд шуданд"
+      },
+      "entry": "widgets/pulse.html",
+      "sizes": ["small", "wide"],
+      "refresh_seconds": 120,
+      "scopes": ["openid"],
+      "data": "/api/widgets/pulse",
+      "open": "/",
+      "demo": { "campus": "Demo campus", "today": 42, "hours": [2, 5, 9, 14, 12, 8, 4, 3] }
+    }
+  ]
+}

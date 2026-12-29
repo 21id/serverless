@@ -1,4 +1,5 @@
 import { join, resolve, sep } from "node:path";
+import { parseWidgets, type Widget } from "@21id/host/widgets";
 import { CliError } from "./context.ts";
 
 export const CONFIG_FILE = "21id.json";
@@ -15,6 +16,8 @@ export interface ProjectConfig {
   build?: string;
   schedules?: Schedule[];
   scopes?: string[];
+  /** Parts of the app for the 21ID main screen; `entry` is a page inside `public`. */
+  widgets?: Widget[];
 }
 export interface Project {
   dir: string;
@@ -48,6 +51,13 @@ export async function loadProject(dir: string): Promise<Project> {
   for (const schedule of config.schedules ?? [])
     if (!schedule.cron || !schedule.path?.startsWith("/api/")) throw invalid(`every schedule needs "cron" and a "path" under /api/`);
   if (config.schedules?.length && !config.server) throw invalid("schedules need a server");
+  if (config.widgets) {
+    try {
+      config.widgets = parseWidgets(config);
+    } catch (error) {
+      throw invalid((error as Error).message);
+    }
+  }
   return { dir: resolve(dir), config };
 }
 
