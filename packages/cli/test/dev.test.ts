@@ -1,3 +1,4 @@
+import { EventEmitter } from "node:events";
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { chmod, cp, mkdir } from "node:fs/promises";
 import { join } from "node:path";
@@ -111,6 +112,32 @@ test("a broken app server is reported and the portal learns of the fix", async (
       await chmod(locked, 0o700);
       await again.cancel();
     }
+  } finally {
+    await running.stop();
+  }
+});
+
+test.each(["while running", "from the start"])("a watcher that fails %s is replaced by looking at file times", async (when) => {
+  const project = testContext({ fetch: async () => new Response(null, { status: 500 }) });
+  await Bun.write(join(project.home, "21id.json"), JSON.stringify({ slug: "polled", public: "public" }));
+  await Bun.write(join(project.home, "public/index.html"), "<p>x</p>");
+  const failing = Object.assign(new EventEmitter(), { close() {} });
+  const denied = new Error("EACCES: permission denied, watch");
+  const watch = (() => {
+    if (when === "from the start") throw denied;
+    return failing;
+  }) as any;
+  const running = await startDev(project.context as any, await loadProject(project.home), { port: 0, watch });
+  try {
+    if (when === "while running") failing.emit("error", denied);
+    expect(project.err.join("\n")).toContain("Checking for changes");
+    await Bun.write(join(project.home, "public/index.html"), "<p>changed</p>");
+    let page = "";
+    for (let i = 0; i < 100 && !page.includes("changed"); i++) {
+      await Bun.sleep(50);
+      page = await (await fetch(running.appUrl)).text();
+    }
+    expect(page).toContain("changed");
   } finally {
     await running.stop();
   }

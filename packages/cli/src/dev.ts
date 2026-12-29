@@ -1,4 +1,4 @@
-import { watch } from "node:fs";
+import { watch, type FSWatcher } from "node:fs";
 import { lstat, readdir } from "node:fs/promises";
 import { join, relative, sep } from "node:path";
 import { verifyLaunch } from "@21id/app/server";
@@ -130,7 +130,8 @@ new EventSource("/__dev/events").onmessage = () => location.reload();
 export async function startDev(
   context: Context,
   project: Project,
-  options: { port: number; watch?: boolean },
+  /** `watch`: false watches nothing; a function stands in for `fs.watch`. */
+  options: { port: number; watch?: boolean | typeof watch },
 ): Promise<DevServer> {
   const { config, dir } = project;
   const appId = config.appId ?? DEV_APP_ID;
@@ -332,17 +333,41 @@ export async function startDev(
 
   const closed = Promise.withResolvers<void>();
   let timer: ReturnType<typeof setTimeout> | undefined;
-  const watcher =
-    options.watch === false
-      ? undefined
-      : watch(dir, { recursive: true }, (_, name) => {
-          if (UNWATCHED.test(relative(dir, join(dir, String(name))))) return;
-          clearTimeout(timer);
-          timer = setTimeout(queue, 150, false);
-        });
+  let watcher: FSWatcher | undefined;
+  let poll: ReturnType<typeof setTimeout> | undefined;
+  let stopped = false;
+  const look = () => {
+    poll = setTimeout(async () => {
+      await queue(false);
+      if (!stopped) look();
+    }, 500);
+  };
+  // Linux cannot watch a tree with a folder that may not be read. Comparing file times still works.
+  const fallBack = (error: unknown) => {
+    watcher?.close();
+    watcher = undefined;
+    if (poll || stopped) return;
+    context.err(`Cannot watch every folder (${(error as Error).message}). Checking for changes twice a second instead.`);
+    look();
+  };
+  if (options.watch !== false) {
+    try {
+      const start = typeof options.watch === "function" ? options.watch : watch;
+      watcher = start(dir, { recursive: true }, (_, name) => {
+        if (UNWATCHED.test(relative(dir, join(dir, String(name))))) return;
+        clearTimeout(timer);
+        timer = setTimeout(queue, 150, false);
+      });
+      watcher.on("error", fallBack);
+    } catch (error) {
+      fallBack(error);
+    }
+  }
 
   const stop = async () => {
+    stopped = true;
     clearTimeout(timer);
+    clearTimeout(poll);
     watcher?.close();
     await building;
     child?.kill();

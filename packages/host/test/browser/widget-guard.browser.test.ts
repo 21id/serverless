@@ -23,6 +23,8 @@ describe.skipIf(!external && !process.env.WIDGET_ENGINES).each(engines)("hostile
   /** The engines that get widgets, as the wrapper page decides it. */
   const runs = (header: boolean) => engine === "webkit" || (engine === "chromium" && header) || (engine === "firefox" && FIREFOX_WIDGETS);
 
+  let announced = false;
+
   /** Opens the address in a fresh profile. A private window would not do: Chromium never preconnects in one. */
   async function open(url: string): Promise<() => Promise<unknown>> {
     if (external) {
@@ -33,8 +35,16 @@ describe.skipIf(!external && !process.env.WIDGET_ENGINES).each(engines)("hostile
     const playwright = await import("playwright-core");
     const profile = await mkdtemp(join(tmpdir(), "21id-browser-"));
     const context = await playwright[engine].launchPersistentContext(profile, {
-      channel: engine === "chromium" ? process.env.WIDGET_CHANNEL : undefined,
+      // The whole Chromium: the headless shell that Playwright picks by itself never preconnects.
+      channel: engine === "chromium" ? (process.env.WIDGET_CHANNEL ?? "chromium") : undefined,
+      // Playwright's Firefox opens no connection ahead of time, and Firefox sends no STUN to this
+      // computer: with either, a listener could not hear what a widget would do to a real server.
+      firefoxUserPrefs: { "network.http.speculative-parallel-limit": 20, "media.peerconnection.ice.loopback": true },
     });
+    if (!announced) {
+      announced = true;
+      console.log(engine, context.browser()?.version());
+    }
     await (context.pages()[0] ?? (await context.newPage())).goto(url);
     return async () => {
       await context.close();
