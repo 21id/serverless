@@ -36,6 +36,8 @@ services:
       SQL_SOCKET: /run/21id/sql.sock
       EDGE_PROXY: 21id-caddy
       APPS_DOMAIN: ${APPS_DOMAIN:-21app.uz}
+      # Short name of our own app shown at the domain itself; empty leaves it closed.
+      DIRECTORY_SLUG: ${DIRECTORY_SLUG:-}
       PORTAL_ORIGIN: ${PORTAL_ORIGIN:-https://app.21id.uz}
       DOCS_ORIGIN: ${DOCS_ORIGIN:-https://docs.21id.uz}
     volumes: [data:/data, sql-socket:/run/21id]
