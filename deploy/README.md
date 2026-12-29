@@ -76,8 +76,12 @@ The runner holds the Docker socket, which is root on the server: publish no port
 
 ## 5. Traefik passthrough (Dokploy)
 
-Add [`traefik-21app.yml`](traefik-21app.yml) as a dynamic configuration file. Only `*.21app.uz` is
+Add [`traefik-21app.yml`](traefik-21app.yml) as a dynamic configuration file. Only `21app.uz` and `*.21app.uz` are
 passed to Caddy; every existing route, including `21id.uz`, is untouched.
+
+`21app.uz` itself shows the app directory once `DIRECTORY_SLUG=directory` is set for the host. Do that
+only after `python -m web21.manage directory <APP_ID>` gave the short name to our own app: the
+name is reserved, so no student can take it. Until then the address answers 404.
 
 Custom domains: do not give Traefik an HTTP provider pointing at the host, which could then
 define any route, `21id.uz` included. The `domains` service writes a file with TCP passthrough

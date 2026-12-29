@@ -20,6 +20,8 @@ Telegram and e-mail (codes are shown on screen), auth-api (only its permission l
 docs sandbox console does not sign in. The bot's real broadcast worker sends to the fake
 Telegram; a new nickname signing in is verified as a new student and gets the default messages.
 
+`examples/widget` is deployed too, so the marketplace (`/api/public/widgets`) has one real widget.
+
 The first start seeds 63 invented students on two campuses, a month of sign-ins, cards, app
 requests, reports and two messages.
 
