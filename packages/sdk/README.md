@@ -58,7 +58,7 @@ log.info(...args) / log.warn(...args) / log.error(...args)   // shown by `21id l
 
 - `Api21Method`: `me`, `contacts`, `communities`, `card`, `directory.search`, `messages.send`,
   `moderated.submit`, `moderated.mine`, `moderated.received`, `moderated.guess`, `moderated.wall`,
-  `moderated.admin_list`, `moderated.admin_update`, `moderated.admin_delete` (global administrators only) (admin-granted
+  `moderated.admin_list`, `moderated.admin_update`, `moderated.admin_delete`, `moderated.admin_decide` (global administrators only) (admin-granted
   `messages:moderated`; every message is approved by an administrator before delivery). `moderated.submit` also answers
   `sender_paused` (403) and, after repeated `audience_empty`, `rate_limited` (429). `moderated.mine`
   leaves `recipients` and `delivered` out for a single-student audience.

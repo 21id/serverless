@@ -5,7 +5,7 @@ import { fakeCall, student } from "../src/fakes.ts";
 const SCOPES = ["school:read", "school:students:read", "contacts:read", "communities:read", "card:read", "directory:read", "messages:send", "messages:moderated", "school:logtime:read", "school:feedback:read"];
 const OWN = ["profile", "projects", "points", "xpHistory", "skills", "coalition", "badges", "logtime", "feedback"];
 const OTHERS = ["campuses", "campusStudents", "student", "studentProjects", "studentPoints", "studentXpHistory", "studentCoalition", "projects.graph", "project"];
-const ID21 = ["me", "contacts", "communities", "card", "directory.search", "messages.send", "moderated.submit", "moderated.mine", "moderated.received", "moderated.guess", "moderated.wall", "moderated.admin_list", "moderated.admin_update", "moderated.admin_delete"];
+const ID21 = ["me", "contacts", "communities", "card", "directory.search", "messages.send", "moderated.submit", "moderated.mine", "moderated.received", "moderated.guess", "moderated.wall", "moderated.admin_list", "moderated.admin_update", "moderated.admin_delete", "moderated.admin_decide"];
 const code = (call: () => unknown) => {
   try {
     call();
