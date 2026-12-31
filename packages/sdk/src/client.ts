@@ -234,7 +234,50 @@ function restore<U>(scope: string): Kept<U> | null {
   return null;
 }
 
-export interface Connection<U = { sub: string; nickname: string; campus?: string; wave?: string }> {
+/** Longest `image` that `messages.send` and `moderated.submit` accept, in base64 characters. */
+export const IMAGE_LIMIT = 700_000;
+/** The platform stores nothing larger. */
+const IMAGE_SIDE = 2560;
+
+async function base64(blob: Blob): Promise<string> {
+  const bytes = new Uint8Array(await blob.arrayBuffer());
+  let binary = "";
+  // In pieces: a whole photo does not fit the arguments of one call.
+  for (let at = 0; at < bytes.length; at += 0x8000) binary += String.fromCharCode(...bytes.subarray(at, at + 0x8000));
+  return btoa(binary);
+}
+
+/**
+ * The `image` of a message, from a file or a canvas. A JPEG, PNG or WebP file already within the
+ * limit is passed as it is; anything else becomes a JPEG on white, at lower quality and then
+ * smaller until it fits.
+ */
+export async function imageBase64(source: Blob | HTMLCanvasElement | OffscreenCanvas): Promise<string> {
+  const file = source instanceof Blob;
+  if (file && /^image\/(jpeg|png|webp)$/.test(source.type) && Math.ceil(source.size / 3) * 4 <= IMAGE_LIMIT) return base64(source);
+  const picture = file ? await createImageBitmap(source) : source;
+  try {
+    const canvas = document.createElement("canvas");
+    const context = canvas.getContext("2d")!;
+    for (let scale = Math.min(1, IMAGE_SIDE / Math.max(picture.width, picture.height)); ; scale *= 0.75) {
+      canvas.width = Math.max(1, Math.round(picture.width * scale));
+      canvas.height = Math.max(1, Math.round(picture.height * scale));
+      context.fillStyle = "#fff";
+      context.fillRect(0, 0, canvas.width, canvas.height);
+      context.drawImage(picture, 0, 0, canvas.width, canvas.height);
+      for (const quality of [0.9, 0.75, 0.6]) {
+        const jpeg = await new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, "image/jpeg", quality));
+        if (!jpeg) throw new Error("This image cannot be encoded");
+        if (Math.ceil(jpeg.size / 3) * 4 <= IMAGE_LIMIT) return base64(jpeg);
+      }
+      if (Math.max(canvas.width, canvas.height) <= 64) throw new Error("This image cannot be made small enough");
+    }
+  } finally {
+    if (file) (picture as ImageBitmap).close();
+  }
+}
+
+export interface Connection<U = { sub: string; nickname: string; campus?: string; wave?: string; account_type?: "adm" | "sup" | null }> {
   user: U;
   /**
    * `fetch` for your own `/api/*` with the session attached; signs in again once on 401. Answer 401

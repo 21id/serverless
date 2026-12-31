@@ -215,11 +215,15 @@ export const kv = {
     rpc<{ keys: string[]; cursor: string | null }>("kv.list", options),
 };
 
+/** `adm` is Administration, `sup` is Support. */
+export type AccountType = "adm" | "sup";
 export interface User {
   sub: string;
   nickname: string;
   campus?: string;
   wave?: string;
+  /** Set for 21ID staff accounts, which have no School 21 data; absent or null for students. It grants no rights. */
+  account_type?: AccountType | null;
   [claim: string]: unknown;
 }
 export interface Session {
@@ -244,7 +248,9 @@ export type Api21Method =
   | "moderated.admin_list"
   | "moderated.admin_update"
   | "moderated.admin_delete"
-  | "moderated.admin_decide";
+  | "moderated.admin_decide"
+  | "moderated.admin_image"
+  | "moderated.admin_broadcast";
 /** `logtime` needs `school:logtime:read`, `feedback` needs `school:feedback:read`, the rest `school:read`. */
 export type School21OwnMethod = "profile" | "projects" | "points" | "xpHistory" | "skills" | "coalition" | "badges" | "logtime" | "feedback";
 /** Need the admin-granted `school:students:read` scope. */
@@ -262,6 +268,23 @@ export type School21AllMethod =
 const call = <T>(api: "21id" | "school21", method: string, params: object, session: Session | null) =>
   rpc<T>("call", { api, method, params, session: session?.token ?? null });
 
+/**
+ * `messages.send`. An `image` needs the admin-granted `messages:images` scope, and the template
+ * text then has to fit a photo caption (`caption_too_long`).
+ */
+export interface MessageSend {
+  template_id: string;
+  recipient: string;
+  values: Record<string, string>;
+  idempotency_key: string;
+  /** Base64 JPEG, PNG or WebP without a `data:` prefix, at most 700000 characters: see `imageBase64` in `@21id/app/client`. */
+  image?: string;
+}
+export interface MessageSent {
+  id: string;
+  status: "accepted";
+}
+
 /** A student is named by nickname, a tribe and a wave by the names `directory.search` returns. */
 /** `tree` is delivered to nobody: the approved message shows on `moderated.wall`. */
 export type ModeratedAudience = { type: "user" | "tribe" | "wave"; value: string } | { type: "tree" };
@@ -278,6 +301,8 @@ export interface ModeratedSubmit {
   text: string;
   /** False keeps the author secret until a recipient guesses them. */
   signed: boolean;
+  /** As `MessageSend.image`, without an extra scope: the moderator sees it before anyone receives it. */
+  image?: string;
 }
 export interface ModeratedSubmitted {
   id: string;
@@ -311,6 +336,21 @@ export interface ModeratedReceivedItem {
   /** The author's campus after one wrong guess, their wave after two. */
   hint?: string;
 }
+/** A message from the 21ID administration to everyone, in the reader's language. */
+export interface ModeratedOfficialItem {
+  id: string;
+  audience_type: "all";
+  from_name: string;
+  official: true;
+  text: string;
+  received_at: string;
+  signed: true;
+  guesses_left: 0;
+}
+/** `moderated.received`: `official` comes with the first page only. */
+export interface ModeratedReceivedPage extends ModeratedPage<ModeratedReceivedItem> {
+  official?: ModeratedOfficialItem[];
+}
 /** `moderated.wall`: approved tree messages of this app. An unsigned one stays anonymous for good. */
 export interface ModeratedWallItem {
   id: string;
@@ -340,6 +380,37 @@ export interface ModeratedAdminItem {
   revision: number;
   created_at: string;
   sent_at?: string;
+  /** Fetch it with `moderated.admin_image`. */
+  has_image?: boolean;
+}
+/** `moderated.admin_image` {id}. */
+export interface ModeratedAdminImage {
+  image: string;
+}
+/**
+ * `moderated.admin_broadcast`: an official card to everyone. It is `pending` until the platform's
+ * moderator confirms it in Telegram; `moderated.admin_decide` answers `telegram_only` for it. A test
+ * goes to the administrator alone, at once. Errors: `admin_required`, `already_sending`,
+ * `already_sent` (the same card within 24 hours: pass `repeat`), `moderation_unavailable`,
+ * `idempotency_conflict`, `invalid_params`.
+ */
+export interface ModeratedAdminBroadcast {
+  idempotency_key: string;
+  /** 1 to 40 characters on one line, always shown under the platform's "sent by the 21ID administration". */
+  from_name: string;
+  /** 1 to 850 characters each; English is the fallback. */
+  texts: { en: string; ru?: string; uz?: string; uz_new?: string; tg?: string };
+  image: string;
+  /** True sends it to the administrator only. */
+  test?: boolean;
+  /** Send a card again that already went out in the last 24 hours. */
+  repeat?: boolean;
+}
+export interface ModeratedAdminBroadcasted {
+  id: string;
+  /** "approved" only for a test. */
+  status: "pending" | "approved";
+  recipients_estimate: number;
 }
 /** `moderated.mine`, `moderated.received`, `moderated.wall` and `moderated.admin_list`: pass `next` back as `after`. */
 export interface ModeratedPage<T> {
