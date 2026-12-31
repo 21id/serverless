@@ -96,3 +96,84 @@ describe("signIn", () => {
     expect(calls).toBe(0);
   });
 });
+
+describe("connect across reloads", () => {
+  const real = g.fetch;
+  let refuse = false;
+  let exchanges = 0;
+  let expires: string | number;
+  beforeEach(() => {
+    refuse = false;
+    exchanges = 0;
+    expires = new Date(Date.now() + 3_600_000).toISOString();
+    g.fetch = async (input: URL | string, init?: RequestInit) => {
+      const url = String(input);
+      if (url.endsWith("/oauth2/token")) return Response.json({ access_token: "at" });
+      if (url === "/api/21id/session")
+        return init ? (exchanges++, Response.json({ session: `s${exchanges}`, user: { sub: "u", nickname: "ada" }, expires_at: expires })) : Response.json({ appId: "app1" });
+      return new Response(new Headers(init?.headers).get("authorization"), { status: refuse ? 401 : 200 });
+    };
+  });
+  afterEach(() => (g.fetch = real));
+
+  /** Leaves for 21ID and comes back with a code. */
+  async function comeBack(scope?: string) {
+    const state = new URL(assigned).searchParams.get("state");
+    assigned = "";
+    visit(`https://demo.21app.uz/?code=c&state=${state}`);
+    const connection = (await connect({ scope }))!;
+    visit("https://demo.21app.uz/");
+    return connection;
+  }
+  async function enter(scope?: string) {
+    expect(await connect({ scope })).toBeNull();
+    return comeBack(scope);
+  }
+
+  test("a reload keeps the session without leaving the page", async () => {
+    await enter();
+    const again = (await connect())!;
+    expect(again.user.nickname).toBe("ada");
+    expect(await (await again.fetch("/api/x")).text()).toBe("Bearer s1");
+    expect([assigned, exchanges]).toEqual(["", 1]);
+  });
+
+  test("an ended session or one without an end is not used", async () => {
+    for (const end of [new Date(Date.now() + 1000).toISOString(), Math.floor(Date.now() / 1000) - 5, undefined]) {
+      expires = end!;
+      await enter();
+      expect(await connect()).toBeNull();
+      expect(assigned).toContain("/oauth2/auth");
+      await comeBack();
+    }
+  });
+
+  test("more permissions than before ask 21ID, fewer do not", async () => {
+    await enter("openid profile school:read");
+    expect(await connect({ scope: "openid school:read" })).not.toBeNull();
+    expect(await connect({ scope: "openid school:read directory:read" })).toBeNull();
+    expect(new URL(assigned).searchParams.get("scope")).toBe("openid school:read directory:read");
+  });
+
+  test("a refused session is dropped and signed in again once, never in a loop", async () => {
+    await enter();
+    refuse = true;
+    const kept = (await connect())!;
+    expect((await kept.fetch("/api/x")).status).toBe(401);
+    expect(assigned).toContain("/oauth2/auth");
+    const next = await comeBack();
+    expect((await next.fetch("/api/x")).status).toBe(401);
+    expect(assigned).toBe("");
+    // The refused session is not picked up by a reload either.
+    expect(sessionStorage.getItem("21id:session")).toBeNull();
+  });
+
+  test("asking for a permission again tells 21ID to show the question", async () => {
+    await signIn({ clientId: "app1", scope: "openid school:read", prompt: "consent" });
+    expect(new URL(assigned).searchParams.get("prompt")).toBe("consent");
+    // Whatever the page itself asks for, the session has what was asked then.
+    await comeBack("openid");
+    expect(await connect({ scope: "openid school:read" })).not.toBeNull();
+    expect(assigned).toBe("");
+  });
+});
