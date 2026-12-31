@@ -63,6 +63,49 @@ export function launch(options: { timeout?: number } = {}): Promise<Launch | nul
 
 export const close = () => post({ type: "21id:close" });
 
+export interface BackControl {
+  /** True while the app has a screen of its own to return from. */
+  setCanGoBack(canGoBack: boolean): void;
+  destroy(): void;
+}
+
+/**
+ * Lets Telegram's Back button go back inside your app. While `setCanGoBack(true)`, a press calls
+ * `handler`; otherwise it closes the window, which the window's own close button always does.
+ */
+export function onBack(handler: () => void): BackControl {
+  if (!framed()) return { setCanGoBack() {}, destroy() {} };
+  const origin = portal();
+  let can = false;
+  const tell = () => post({ type: "21id:back-state", canGoBack: can });
+  const listen = (event: MessageEvent) => {
+    if (!can || event.source !== window.parent || event.origin !== origin || event.data?.type !== "21id:back") return;
+    // Answered first: 21ID waits half a second, the handler may take longer.
+    post({ type: "21id:back-handled" });
+    handler();
+  };
+  // 21ID forgets the state when the frame finishes loading, so it is said again then.
+  const loaded = () => {
+    if (can) tell();
+  };
+  window.addEventListener("message", listen);
+  window.addEventListener("load", loaded);
+  return {
+    setCanGoBack(canGoBack) {
+      can = canGoBack;
+      tell();
+    },
+    destroy() {
+      window.removeEventListener("message", listen);
+      window.removeEventListener("load", loaded);
+      if (can) {
+        can = false;
+        tell();
+      }
+    },
+  };
+}
+
 /** Opens an https link; inside 21ID the student is asked first. */
 export function openLink(url: string): void {
   const target = new URL(url, location.href);
