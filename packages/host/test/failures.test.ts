@@ -7,6 +7,7 @@ import { BadRequest } from "../../runner/src/docker.ts";
 import { hostConfig } from "../src/config.ts";
 import { startEgress } from "../src/egress.ts";
 import { errorResponse } from "../src/errors.ts";
+import { startHost } from "../src/index.ts";
 import { AppStore } from "../src/store.ts";
 import { webAppClient } from "../src/webapp.ts";
 import { APP_A, raw, tempDir } from "./helpers.ts";
@@ -157,6 +158,43 @@ test("a database process that cannot start fails the call", async () => {
     await expect(store.call(APP_A, "db.query", { sql: "SELECT 1" })).rejects.toMatchObject({ code: "db_crashed" });
   } finally {
     store.close();
+    dir.remove();
+  }
+});
+
+test("while the app list cannot be read, visitors are asked to retry, and the next visit loads it", async () => {
+  const dir = tempDir();
+  let down = true;
+  const host = await quiet(() =>
+    startHost({
+      dataDir: dir.path,
+      secretKey: Buffer.alloc(32, 7),
+      runtimeToken: "runtime-token",
+      internalToken: "internal-token",
+      runner: { start: async () => ({ address: "127.0.0.1:1" }), stop: async () => {}, list: async () => [] },
+      minFreeBytes: 0,
+      listen: { public: 0, internal: 0, proxy: 0, hostname: "127.0.0.1" },
+      webApp: {
+        url: "http://web.test",
+        async fetch() {
+          if (down) throw new Error("web-app is down");
+          return Response.json({ items: [] });
+        },
+      },
+    }),
+  );
+  const visit = (accept: string) => fetch(host.publicUrl, { headers: { host: "board.21app.uz", accept } });
+  try {
+    await quiet(async () => {
+      const page = await visit("text/html");
+      expect([page.status, page.headers.get("retry-after"), await page.text()]).toEqual([503, "2", expect.stringContaining("Starting")]);
+      const api = await visit("application/json");
+      expect([api.status, ((await api.json()) as { error: { code: string } }).error.code]).toEqual([503, "starting"]);
+    });
+    down = false;
+    expect((await visit("text/html")).status).toBe(404);
+  } finally {
+    await host.stop();
     dir.remove();
   }
 });
