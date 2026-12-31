@@ -42,12 +42,21 @@ export function containerSpec(options: DockerOptions, appId: string, env: Record
       MemorySwap: 128 * 1024 * 1024,
       NanoCpus: 250_000_000,
       PidsLimit: 64,
+      Ulimits: [{ Name: "nofile", Soft: 1024, Hard: 1024 }],
       Tmpfs: { "/tmp": "rw,noexec,nosuid,nodev,size=16m" },
       LogConfig: { Type: "json-file", Config: { "max-size": "1m", "max-file": "1" } },
       RestartPolicy: { Name: "no" },
       Privileged: false,
     },
   };
+}
+
+/** The isolation the specification above relies on exists only in this engine setup. */
+export function checkEngine(info: { ServerVersion?: string; Runtimes?: Record<string, { runtimeArgs?: string[] }> }, runtime: string) {
+  // gateway_mode_ipv4=isolated is silently ignored by older engines.
+  if (!(Number.parseInt(info.ServerVersion ?? "", 10) >= 28)) throw new Error(`Docker 28 or newer is required, found ${info.ServerVersion}`);
+  const args = (info.Runtimes?.[runtime]?.runtimeArgs ?? []).join(" ");
+  if (/--network[= ]host/.test(args)) throw new Error(`Runtime '${runtime}' must not use --network=host`);
 }
 
 export function docker(options: DockerOptions) {
@@ -87,6 +96,29 @@ export function docker(options: DockerOptions) {
     await api("DELETE", `/containers/${id}?force=true`, undefined, [404, 409]);
     await api("POST", `/networks/${id}/disconnect`, { Container: options.hostContainer, Force: true }, [403, 404, 500]);
     await api("DELETE", `/networks/${id}`, undefined, [404]);
+  }
+
+  /** A registered name proves nothing: run a container and see that gVisor's kernel answers. */
+  async function probe(image: string) {
+    const id = `${prefix}probe`;
+    const remove = () => api("DELETE", `/containers/${id}?force=true`, undefined, [404]);
+    await remove();
+    try {
+      await api("POST", `/containers/create?name=${id}`, {
+        Image: image,
+        Entrypoint: ["dmesg"],
+        Cmd: [],
+        // gVisor lets only CAP_SYSLOG read its kernel's messages.
+        HostConfig: { Runtime: options.runtime, NetworkMode: "none", CapAdd: ["SYSLOG"] },
+      });
+      await api("POST", `/containers/${id}/start`);
+      await api("POST", `/containers/${id}/wait`);
+      if (!String(await api("GET", `/containers/${id}/logs?stdout=true`)).includes("gVisor")) {
+        throw new Error("The runsc runtime does not run containers under gVisor");
+      }
+    } finally {
+      await remove();
+    }
   }
 
   return {
@@ -136,12 +168,14 @@ export function docker(options: DockerOptions) {
     async check() {
       const info = await api("GET", "/info");
       if (!info.Runtimes?.[options.runtime]) throw new Error(`Docker runtime '${options.runtime}' is not installed (see deploy/README.md)`);
+      if (options.production) checkEngine(info, options.runtime);
       const image = options.image ?? IMAGE;
       const found = await api("GET", `/images/${image}/json`, undefined, [404]);
       if (!found.Id) {
         await api("POST", `/images/create?fromImage=${encodeURIComponent(image)}`);
         await api("GET", `/images/${image}/json`);
       }
+      if (options.runtime === "runsc") await probe(image);
     },
   };
 }

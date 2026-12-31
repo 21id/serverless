@@ -5,7 +5,7 @@ tcp:
   routers:
     21id-apps:
       entryPoints: [websecure]
-      rule: HostSNIRegexp(`^[a-z0-9-]+\.21app\.uz$`)
+      rule: HostSNI(`21app.uz`) || HostSNIRegexp(`^[a-z0-9-]+\.21app\.uz$`)
       service: 21id-caddy
       tls:
         passthrough: true

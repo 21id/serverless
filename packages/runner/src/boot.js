@@ -28,6 +28,8 @@ let failed = false;
 Bun.serve({
   port: Number(process.env.TWENTYONE_PORT) || 3000,
   hostname: "0.0.0.0",
+  // The host ends calls itself, after at most 60 s; Bun would drop a quiet one after 10 s.
+  idleTimeout: 70,
   maxRequestBodySize: 1024 * 1024 + 1,
   async fetch(request) {
     if (new URL(request.url).pathname === "/_21id/ready") return new Response(null, { status: failed ? 500 : app ? 200 : 503 });

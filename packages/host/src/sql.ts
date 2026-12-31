@@ -30,11 +30,16 @@ function blank(sql: string): boolean {
 }
 
 // A process that was just killed may still be releasing its lock; wait instead of failing.
-const BUSY = "PRAGMA busy_timeout=1000; ";
+// Sorts stay in memory, where they count against the process: never in an unmetered /tmp.
+const BASE =
+  "PRAGMA busy_timeout=1000; PRAGMA temp_store=MEMORY; PRAGMA journal_size_limit=4194304; ";
+
+// No single value may be larger than a result: `zeroblob(900000000)` is refused unallocated.
+const OPEN = { allowExtension: false, limits: { length: 8 * 1024 * 1024 } };
 
 export function openDatabase(path: string): DatabaseSync {
-  const db = new DatabaseSync(path, { allowExtension: false });
-  db.exec(BUSY + "PRAGMA journal_mode=WAL; PRAGMA trusted_schema=OFF");
+  const db = new DatabaseSync(path, OPEN);
+  db.exec(BASE + "PRAGMA journal_mode=WAL; PRAGMA trusted_schema=OFF");
   const { page_size } = db.prepare("PRAGMA page_size").get() as { page_size: number };
   db.exec(`PRAGMA max_page_count=${Math.floor(LIMITS.dbBytes / page_size)}`);
   return db;
@@ -150,10 +155,11 @@ function kvKey(key: unknown): string {
 }
 
 export function openKv(path: string): DatabaseSync {
-  const db = new DatabaseSync(path, { allowExtension: false });
+  const db = new DatabaseSync(path, OPEN);
   db.exec(
-    BUSY +
-      "PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT NOT NULL, size INTEGER NOT NULL, expires INTEGER) WITHOUT ROWID",
+    BASE +
+      // Keys and overhead on top of the 10 MB of values.
+      "PRAGMA max_page_count=8192; PRAGMA journal_mode=WAL; CREATE TABLE IF NOT EXISTS kv (key TEXT PRIMARY KEY, value TEXT NOT NULL, size INTEGER NOT NULL, expires INTEGER) WITHOUT ROWID",
   );
   return db;
 }
@@ -227,6 +233,7 @@ export function dispatch(db: () => DatabaseSync, store: () => DatabaseSync, meth
   } catch (error) {
     if (error instanceof RpcError) throw error;
     const message = error instanceof Error ? error.message : String(error);
+    if (/out of memory|string or blob too big/.test(message)) throw new RpcError(413, "result_too_large", "The query used too much memory");
     if (/database or disk is full/.test(message)) throw new RpcError(413, "quota_exceeded", "Database is full (50 MB)");
     throw new RpcError(400, "sql_error", message);
   }

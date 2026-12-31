@@ -6,6 +6,7 @@ import { randomBytes } from "node:crypto";
 import { cpSync, existsSync, mkdirSync, openSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { IMAGE } from "../packages/runner/src/docker.ts";
+import { hostEnv, urls, webEnv, type State } from "./demo-env.ts";
 
 const SERVERLESS = join(import.meta.dir, "..");
 const UPGRADE = join(SERVERLESS, "..");
@@ -15,20 +16,6 @@ const LABEL = "uz.21id.demo";
 const PYTHON = join(UPGRADE, "web-app/.venv/bin/python");
 const BOT_PYTHON = join(UPGRADE, "bot/.venv/bin/python");
 const DOCS = join(UPGRADE, "docs/build/client");
-
-export interface State {
-  run: string;
-  mode: "docker" | "process";
-  ports: Record<"portal" | "apps" | "runner" | "id" | "docs" | "site", number>;
-  secrets: Record<"runtime" | "runner" | "internal" | "key" | "otp" | "launch" | "mini" | "widget", string>;
-  mongo: string;
-  redis: string;
-  site?: string;
-  pids: number[];
-  apps: string[];
-  stats?: boolean;
-  ready?: boolean;
-}
 
 const load = (): State | null => (existsSync(STATE) ? JSON.parse(readFileSync(STATE, "utf8")) : null);
 const save = (state: State) => writeFileSync(STATE, JSON.stringify(state, null, 2), { mode: 0o600 });
@@ -63,62 +50,8 @@ async function until(what: string, check: () => Promise<boolean> | boolean, seco
   throw new Error(`${what} did not become ready; see logs in ${DIR}`);
 }
 
-const urls = (state: State) => ({
-  portal: `http://localhost:${state.ports.portal}`,
-  hello: `http://hello.localhost:${state.ports.apps}`,
-  site: `http://localhost:${state.ports.site}`,
-  docs: `http://127.0.0.1:${state.ports.docs}`,
-  deploy: `http://127.0.0.1:${state.ports.apps}`,
-  id: `http://127.0.0.1:${state.ports.id}`,
-});
-
 /** Only what each part needs: nothing of the caller's environment or .env files. */
 const base = () => ({ PATH: process.env.PATH!, HOME: process.env.HOME! });
-
-export function hostEnv(state: State, from: string) {
-  return {
-    NODE_ENV: "development",
-    SECRETS_KEY: state.secrets.key,
-    MINI_RUNTIME_TOKEN: state.secrets.runtime,
-    HOST_INTERNAL_TOKEN: state.secrets.internal,
-    RUNNER_TOKEN: state.secrets.runner,
-    RUNNER_URL: `http://${from}:${state.ports.runner}`,
-    WEB_APP_URL: `http://${from}:${state.ports.portal}`,
-    DEMO_PORTAL: urls(state).portal,
-    DEMO_DOCS_ORIGIN: urls(state).docs,
-    DOCS_ORIGIN: urls(state).docs,
-  };
-}
-
-export function webEnv(state: State) {
-  return {
-    DEMO_PORTAL_PORT: String(state.ports.portal),
-    DEMO_APPS_PORT: String(state.ports.apps),
-    MONGO_URI: state.mongo,
-    MONGO_DB: "demo",
-    REDIS_URL: state.redis,
-    MINI_KEY: state.secrets.mini,
-    WIDGET_KEY: state.secrets.widget,
-    OTP_KEY: state.secrets.otp,
-    BOT_USERNAME: "demo_bot",
-    HYDRA_ADMIN: urls(state).id,
-    S3_ENDPOINT: "http://127.0.0.1:9",
-    S3_REGION: "demo",
-    S3_BUCKET: "demo",
-    S21API_LOGIN: "demo",
-    S21API_PASSWORD: "demo",
-    GLOBAL_ADMIN_IDS: "21de00000000000000000003",
-    MINI_RUNTIME_TOKEN: state.secrets.runtime,
-    HOST_INTERNAL_TOKEN: state.secrets.internal,
-    MINI_LAUNCH_PRIVATE_KEY: state.secrets.launch,
-    MINI_HOSTING_DOMAIN: "localhost",
-    MINI_HOST_URL: urls(state).deploy,
-    MINI_PUBLIC_ORIGIN: urls(state).site,
-    // The docs studio calls /api/v1 from the browser; web-app allows exactly this origin.
-    DOCS_ORIGIN: urls(state).docs,
-    PYTHONDONTWRITEBYTECODE: "1",
-  };
-}
 
 async function launch(state: State) {
   const background = (name: string, command: string, args: string[], env: Record<string, string>) => {
@@ -208,7 +141,7 @@ async function signIn(portal: string, nickname: string) {
 type Portal = Awaited<ReturnType<typeof signIn>>;
 
 /** Register, review, deploy and list one app, the way an owner and an admin would. */
-async function publish(state: State, owner: Portal, admin: Portal, source: string, slug: string, description: string) {
+async function publish(state: State, owner: Portal, admin: Portal, source: string, slug: string, name: string, description: string) {
   const domain = `${slug}.example.com`;
   const project = join(DIR, "apps", slug);
   cpSync(source, project, { recursive: true, filter: (path) => !/\/(node_modules|\.21id)(\/|$)/.test(path) });
@@ -217,7 +150,7 @@ async function publish(state: State, owner: Portal, admin: Portal, source: strin
   const config = JSON.parse(readFileSync(join(project, "21id.json"), "utf8"));
 
   const app = await owner("POST", "/api/apps", {
-    name: slug === "hello" ? "Hello, 21" : "21 Stats",
+    name,
     description,
     url: `https://${domain}/`,
     domain,
@@ -231,7 +164,8 @@ async function publish(state: State, owner: Portal, admin: Portal, source: strin
   const { revision } = await admin("GET", `/api/admin/apps/${app.id}?scope=global`);
   await admin("POST", `/api/admin/apps/${app.id}/approve`, { revision });
 
-  const scopes: string[] = (config.scopes ?? []).filter((s: string) => s !== "school:students:read" && s !== "openid");
+  const granted = ["school:students:read", "messages:moderated"];
+  const scopes: string[] = (config.scopes ?? []).filter((s: string) => !granted.includes(s) && s !== "openid");
   await owner("PUT", `/api/apps/${app.id}/mini`, {
     source: "hosted",
     slug,
@@ -256,8 +190,12 @@ async function publish(state: State, owner: Portal, admin: Portal, source: strin
   const listed = await admin("GET", "/api/admin/mini-apps?status=pending");
   const item = listed.items.find((i: { id: string }) => i.id === app.id);
   await admin("POST", `/api/admin/mini-apps/${app.id}/decision`, { decision: "approve", revision: item.mini.revision });
-  if ((config.scopes ?? []).includes("school:students:read"))
-    await admin("PUT", `/api/admin/mini-apps/${app.id}/special-scopes`, { scopes: ["school:students:read"], reason: "Local demo" });
+  const special = granted.filter((s) => (config.scopes ?? []).includes(s));
+  if (special.length) await admin("PUT", `/api/admin/mini-apps/${app.id}/special-scopes`, { scopes: special, reason: "Local demo" });
+  for (const widget of (await owner("GET", `/api/apps/${app.id}/widgets`)).items) {
+    await owner("POST", `/api/apps/${app.id}/widgets/${widget.key}/submit`, { revision: widget.revision });
+    await admin("POST", `/api/admin/widgets/${widget.id}/decision`, { decision: "approve", revision: widget.revision });
+  }
   return app.id as string;
 }
 
@@ -360,12 +298,13 @@ async function start() {
 
   const owner = await signIn(urls(state).portal, "owner");
   const admin = await signIn(urls(state).portal, "admin");
-  await publish(state, owner, admin, join(SERVERLESS, "examples/hello"), "hello", "A greeting, your progress and a shared wall.");
+  await publish(state, owner, admin, join(SERVERLESS, "examples/hello"), "hello", "Hello, 21", "A greeting, your progress and a shared wall.");
+  await publish(state, owner, admin, join(SERVERLESS, "examples/widget"), "campus-pulse", "Campus pulse", "An example with a widget for the main screen.");
   const stats = join(UPGRADE, "stats-app");
   // Deployed once its owner has written the page and the server.
   if (["21id.json", "src/server.ts", "public/index.html"].every((file) => existsSync(join(stats, file)))) {
     try {
-      await publish(state, owner, admin, stats, "stats", "Statistics of synthetic students.");
+      await publish(state, owner, admin, stats, "stats", "21 Stats", "Statistics of synthetic students.");
       state.stats = true;
     } catch (error) {
       console.warn(`stats-app was not deployed: ${(error as Error).message}`);

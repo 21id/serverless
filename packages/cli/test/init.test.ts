@@ -40,11 +40,12 @@ test("the starter template is a whole app, and its source travels without secret
   await Bun.write(join(dir, ".env"), "KEY=<TOKEN>\n");
   await Bun.write(join(dir, "server.pem"), "<KEY>\n");
   await Bun.write(join(dir, "notes.local"), "private");
+  for (const name of ["credentials.json", "service-account-prod.json", "local.sqlite"]) await Bun.write(join(dir, name), "<KEY>");
   await Bun.write(join(dir, ".gitignore"), "node_modules/\n*.local\n");
   const paths = (await sourceFiles(await loadProject(dir))).map((f) => f.path);
   expect(paths).toContain("source/src/server.ts");
   expect(paths).toContain("source/public/main.ts");
-  expect(paths.filter((p) => /node_modules|\.21id\/|\.env|\.pem|\.local|\.gitignore/.test(p))).toEqual([]);
+  expect(paths.filter((p) => /node_modules|\.21id\/|\.env|\.pem|\.local|\.gitignore|credentials|service-account|\.sqlite/.test(p))).toEqual([]);
 
   expect(await run(["init", "other", "--template", "nope"], t.context)).toBe(1);
 });

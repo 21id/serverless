@@ -31,7 +31,7 @@ export function testContext(overrides: Partial<Context> & { fetch: FetchLike }) 
 }
 
 /** A fake 21ID token service: each entry of `polls` answers one device poll. */
-export function fakeIssuer(polls: (string | null)[] = [null]) {
+export function fakeIssuer(polls: (string | null)[] = [null], grant: Record<string, unknown> = {}) {
   const seen: URLSearchParams[] = [];
   let issued = 0;
   const handle = async (input: string | URL | Request, init?: RequestInit): Promise<Response | null> => {
@@ -46,7 +46,7 @@ export function fakeIssuer(polls: (string | null)[] = [null]) {
     if (error === undefined) return Response.json({ error: "authorization_pending" }, { status: 400 });
     if (error) return Response.json({ error }, { status: 400 });
     issued++;
-    return Response.json({ access_token: `at${issued}`, refresh_token: `rt${issued}`, expires_in: 3600 });
+    return Response.json({ access_token: `at${issued}`, refresh_token: `rt${issued}`, expires_in: 3600, ...grant });
   };
   return { handle, seen };
 }

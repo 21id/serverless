@@ -1,6 +1,7 @@
 {
   "name": "@21id/host",
+  "license": "MIT",
   "private": true,
   "type": "module",
-  "exports": { ".": "./src/index.ts", "./store": "./src/store.ts", "./tar": "./src/tar.ts" }
+  "exports": { ".": "./src/index.ts", "./store": "./src/store.ts", "./tar": "./src/tar.ts", "./widgets": "./src/widgets.ts" }
 }

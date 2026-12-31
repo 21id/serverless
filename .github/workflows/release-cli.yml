@@ -1,0 +1,92 @@
+name: Release CLI
+
+on:
+  push:
+    tags: ["cli-v*"]
+
+permissions: {}
+
+concurrency:
+  group: release-cli-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    strategy:
+      matrix:
+        include:
+          - { runner: macos-15, target: darwin-arm64 }
+          - { runner: macos-15-intel, target: darwin-x64 }
+          - { runner: ubuntu-24.04, target: linux-x64 }
+          - { runner: ubuntu-24.04-arm, target: linux-arm64 }
+    env:
+      T: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.5.0
+          no-cache: true # nothing cached may reach a release
+      - run: bun install --frozen-lockfile
+      - name: Tag matches the CLI version
+        run: test "$GITHUB_REF_NAME" = "cli-v$(jq -r .version packages/cli/package.json)"
+      - run: bun packages/cli/scripts/build.ts --target "$T" --out dist
+      - name: Smoke test the binary without Bun
+        run: |
+          d=$(mktemp -d)
+          tar -xzf "dist/21id-$T.tar.gz" -C "$d"
+          e() { env -i PATH=/usr/bin:/bin HOME="$d" "$d/21id" "$@"; }
+          test "cli-v$(e --version)" = "$GITHUB_REF_NAME"
+          e --help >/dev/null
+          e </dev/null >/dev/null
+          e init "$d/app" --template starter
+          e build --dir "$d/app"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: 21id-${{ matrix.target }}
+          path: dist/21id-${{ matrix.target }}.tar.gz
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions:
+      contents: write # create the GitHub release
+      id-token: write # sign the attestation
+      attestations: write
+    steps:
+      - uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
+        with:
+          egress-policy: audit
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.5.0
+          no-cache: true # nothing cached may reach a release
+      - run: bun install --frozen-lockfile
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Checksums, installer and Homebrew formula
+        run: bun packages/cli/scripts/build.ts --release --out dist
+      - uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: |
+            dist/*.tar.gz
+            dist/install.sh
+            dist/checksums.txt
+      # id21.rb is copied to 21id/homebrew-tap/Formula by hand.
+      - name: GitHub release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" dist/* --verify-tag --latest

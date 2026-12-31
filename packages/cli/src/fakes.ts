@@ -12,6 +12,26 @@ export const student = (scopes: string[]) => ({
 });
 
 const project = { id: 1, title: "C2_SimpleBashUtils", type: "INDIVIDUAL", status: "ACCEPTED", completionDateTime: "2026-01-15T10:00:00Z", finalPercentage: 100 };
+const xp = [{ expValue: 200, accrualDateTime: "2026-01-15T10:00:00Z" }];
+const graph = {
+  nodes: [{ id: "n1", label: "C", items: [{ id: "i1", code: "C2", handles: [], entityType: "PROJECT", entityId: 1 }] }],
+  edges: [],
+};
+const feedback = { averageVerifierPunctuality: 4, averageVerifierInterest: 3.5, averageVerifierThoroughness: 3.8, averageVerifierFriendliness: 3.9 };
+const author = { nickname: "friend", photo_url: null };
+const date = "2026-12-20T10:00:00Z";
+const DAY = 86_400_000;
+const day = (ms: number) => new Date(ms).toISOString().slice(0, 10);
+
+/** One week a call, like the platform. */
+function logtime({ from, to }: { from?: string; to?: string }) {
+  const start = Date.parse(from ?? "2026-01-01");
+  const monday = start - ((new Date(start).getUTCDay() + 6) % 7) * DAY;
+  if (Number.isNaN(monday)) throw new CliError("invalid_params", "Check from");
+  const next = day(monday + 7 * DAY);
+  return { week: day(monday), hours: 6.5, next: to && next <= to ? next : null };
+}
+
 const profile = {
   login: "devstud",
   className: "Dev class",
@@ -28,10 +48,12 @@ const OWN: Record<string, (params: any) => unknown> = {
   profile: () => profile,
   projects: (p) => ({ projects: page(p, [project]) }),
   points: () => ({ peerReviewPoints: 5, codeReviewPoints: 10, coins: 120 }),
-  xpHistory: (p) => ({ xpHistory: page(p, [{ expValue: 200, accrualDateTime: "2026-01-15T10:00:00Z" }]) }),
+  xpHistory: (p) => ({ expHistory: page(p, xp) }),
   skills: () => ({ skills: [{ name: "C", points: 120 }] }),
-  coalition: () => ({ name: "Dev coalition", rank: 1 }),
+  coalition: () => ({ coalitionId: 1, name: "Dev coalition", rank: 1 }),
   badges: () => ({ badges: [] }),
+  logtime,
+  feedback: () => feedback,
 };
 const ALL: Record<string, (params: any) => unknown> = {
   campuses: () => ({ campuses: [{ id: "dev-campus", shortName: "Tashkent", fullName: "Tashkent" }] }),
@@ -41,7 +63,7 @@ const ALL: Record<string, (params: any) => unknown> = {
   studentPoints: OWN.points!,
   studentXpHistory: OWN.xpHistory!,
   studentCoalition: OWN.coalition!,
-  "projects.graph": () => ({ projects: [project] }),
+  "projects.graph": () => graph,
   project: () => project,
 };
 const ID21: Record<string, (params: any) => unknown> = {
@@ -51,6 +73,31 @@ const ID21: Record<string, (params: any) => unknown> = {
   card: () => ({ card: null }),
   "directory.search": () => ({ items: [{ nickname: "friend", photo_url: null, campus: "Tashkent", wave: "Dev", parallel: null, tribe: null }], next: null }),
   "messages.send": () => ({ id: "dev-message", status: "accepted" }),
+  "moderated.submit": () => ({ id: "dev-thanks", status: "pending" }),
+  "moderated.mine": () => ({
+    items: [
+      { id: "dev-thanks", audience: { type: "user", value: "friend" }, text: "Thank you for the review!", signed: false, status: "pending", created_at: date },
+      { id: "dev-sent", audience: { type: "wave", value: "Dev" }, text: "Happy New Year!", signed: true, status: "sent", created_at: date, decided_at: date, recipients: 3, delivered: 3 },
+    ],
+    next: null,
+  }),
+  "moderated.wall": () => ({
+    items: [
+      { id: "dev-ball-signed", text: "Happy New Year, everyone!", signed: true, author, approved_at: date },
+      { id: "dev-ball-secret", text: "May your reviews be kind.", signed: false, approved_at: date },
+    ],
+    next: null,
+  }),
+  // One signed, and one secret: guess "friend" to reveal it.
+  "moderated.received": () => ({
+    items: [
+      { id: "dev-signed", audience_type: "user", text: "You helped me a lot this year.", received_at: date, signed: true, author, guesses_left: 3 },
+      { id: "dev-secret", audience_type: "tribe", text: "Glad to be in one tribe with you.", received_at: date, signed: false, guesses_left: 3 },
+    ],
+    next: null,
+  }),
+  "moderated.guess": ({ nickname }) =>
+    String(nickname).toLowerCase() === author.nickname ? { correct: true, guesses_left: 2, author } : { correct: false, guesses_left: 2, hint: "Tashkent" },
 };
 
 const SCOPE: Record<string, string> = {
@@ -59,7 +106,13 @@ const SCOPE: Record<string, string> = {
   card: "card:read",
   "directory.search": "directory:read",
   "messages.send": "messages:send",
+  "moderated.submit": "messages:moderated",
+  "moderated.mine": "messages:moderated",
+  "moderated.received": "messages:moderated",
+  "moderated.guess": "messages:moderated",
+  "moderated.wall": "messages:moderated",
 };
+const SCHOOL_SCOPE: Record<string, string> = { logtime: "school:logtime:read", feedback: "school:feedback:read" };
 
 /** Same refusals as the platform: allowlisted methods, a session for own data, declared scopes. */
 export function fakeCall(api: string, method: string, signedIn: boolean, scopes: string[], params: object): unknown {
@@ -67,7 +120,7 @@ export function fakeCall(api: string, method: string, signedIn: boolean, scopes:
   const table = api === "21id" ? ID21 : api === "school21" ? (all ? ALL : OWN) : null;
   if (!table || !Object.hasOwn(table, method)) throw new CliError("unknown_method", `${api}.${method} does not exist`);
   if (!all && !signedIn) throw new CliError("invalid_session", "Sign in first");
-  const scope = all ? "school:students:read" : api === "school21" ? "school:read" : SCOPE[method];
+  const scope = all ? "school:students:read" : api === "school21" ? (SCHOOL_SCOPE[method] ?? "school:read") : SCOPE[method];
   if (scope && !scopes.includes(scope))
     throw new CliError("insufficient_scope", `Permission ${scope} is required: add it to "scopes" in 21id.json`);
   return table[method]!(params);

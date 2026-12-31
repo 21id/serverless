@@ -10,7 +10,17 @@ export interface HostedApp {
   slug: string;
   status: "draft" | "pending" | "approved" | "rejected" | "suspended";
   hidden: boolean;
+  /** Approved and visible: anyone may open it. Otherwise only insiders, by a preview token. */
+  listed: boolean;
+  /** Opaque id of the owner, for per-owner limits. */
+  owner: string;
   domains: string[];
+  /** Origin of an app that runs elsewhere: only its widgets are served here. */
+  external?: string | null;
+  /** Versions that hold an approved or submitted widget: never removed. */
+  pinned_deployments?: number[];
+  /** Versions whose widgets students can see now. */
+  widget_deployments?: number[];
 }
 
 export function webAppClient(webApp: WebApp, token: string) {
@@ -30,6 +40,7 @@ export function webAppClient(webApp: WebApp, token: string) {
     } catch {
       throw new RpcError(502, "upstream_unavailable", "21ID is unavailable");
     }
+    if (response.status === 204) return null;
     const data = (await response.json().catch(() => null)) as any;
     if (response.ok && data !== null) return data;
     // web-app answers {code, detail: "text"}; FastAPI's plain shape nests the object under detail.
@@ -48,6 +59,7 @@ export function webAppClient(webApp: WebApp, token: string) {
     apps: async (): Promise<HostedApp[]> => (await request("/apps")).items,
     authorize: (access_token: string, app_id: string, action: string): Promise<{ allowed: boolean; user_id: string }> =>
       request("/authorize", { access_token, app_id, action }),
+    widgets: (body: { app_id: string; deployment: number; widgets: object[] }) => request("/widgets", body),
     session: (body: { app_id: string; launch_data?: string; access_token?: string }) => request("/session", body),
     call: (body: { app_id: string; session: string | null; api: string; method: string; params: unknown }) => request("/call", body),
     apiLogs: (appId: string) => request(`/api-logs?app_id=${encodeURIComponent(appId)}`),

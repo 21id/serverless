@@ -7,3 +7,5 @@ dist/
 data/
 temp-*
 __pycache__/
+*.bun-build
+.codegraph/

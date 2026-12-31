@@ -5,6 +5,7 @@ if (typeof app?.fetch !== "function") throw new Error("The server must `export d
 const server = Bun.serve({
   hostname: "127.0.0.1",
   port: 0,
+  idleTimeout: 70,
   maxRequestBodySize: 1024 * 1024,
   fetch: (request) => app.fetch(request, { appId }),
 });

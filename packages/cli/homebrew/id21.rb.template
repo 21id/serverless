@@ -1,0 +1,37 @@
+# Homebrew formula for the tap 21id/homebrew-tap. `scripts/build.ts --release` fills it in.
+# A formula cannot be named "21id": Homebrew makes a Ruby class from the name, and it cannot start with a digit.
+class Id21 < Formula
+  desc "Build, run and deploy 21ID mini-apps"
+  homepage "https://github.com/21id/serverless"
+  version "@VERSION@"
+
+  on_macos do
+    on_arm do
+      url "https://github.com/21id/serverless/releases/download/cli-v@VERSION@/21id-darwin-arm64.tar.gz"
+      sha256 "@SHA_DARWIN_ARM64@"
+    end
+    on_intel do
+      url "https://github.com/21id/serverless/releases/download/cli-v@VERSION@/21id-darwin-x64.tar.gz"
+      sha256 "@SHA_DARWIN_X64@"
+    end
+  end
+
+  on_linux do
+    on_arm do
+      url "https://github.com/21id/serverless/releases/download/cli-v@VERSION@/21id-linux-arm64.tar.gz"
+      sha256 "@SHA_LINUX_ARM64@"
+    end
+    on_intel do
+      url "https://github.com/21id/serverless/releases/download/cli-v@VERSION@/21id-linux-x64.tar.gz"
+      sha256 "@SHA_LINUX_X64@"
+    end
+  end
+
+  def install
+    bin.install "21id"
+  end
+
+  test do
+    assert_equal version.to_s, shell_output("#{bin}/21id --version").strip
+  end
+end

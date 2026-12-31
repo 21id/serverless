@@ -57,7 +57,8 @@ let launching: Promise<Launch | null> | undefined;
 
 /** Launch data from the 21ID window; null when the page is opened on its own. */
 export function launch(options: { timeout?: number } = {}): Promise<Launch | null> {
-  return (launching ??= handshake("21id:ready", options.timeout ?? 3000));
+  // Only a framed page has an answer worth remembering.
+  return framed() ? (launching ??= handshake("21id:ready", options.timeout ?? 3000)) : Promise.resolve(null);
 }
 
 export const close = () => post({ type: "21id:close" });
@@ -80,19 +81,23 @@ const random = () => base64url(crypto.getRandomValues(new Uint8Array(32)));
 export interface SignInOptions {
   /** Your app's OAuth client id. */
   clientId: string;
+  /** Default: the root of this site, the address 21ID registers for a hosted app. */
   redirectUri?: string;
   scope?: string;
   issuer?: string;
   fetch?: FetchLike;
 }
 
+const here = () => location.pathname + location.search + (location.hash ?? "");
+
 /**
  * "Sign in with 21ID". The first call leaves the page and resolves to null;
- * the call made after the redirect back resolves to the tokens.
+ * the call made after the redirect back resolves to the tokens, with the page the student was on
+ * restored in the address bar.
  */
 export async function signIn(options: SignInOptions): Promise<{ accessToken: string; idToken?: string } | null> {
   const issuer = options.issuer ?? ISSUER;
-  const redirectUri = options.redirectUri ?? location.origin + location.pathname;
+  const redirectUri = options.redirectUri ?? location.origin + "/";
   const query = new URLSearchParams(location.search);
   const code = query.get("code");
   const failed = query.get("error");
@@ -100,7 +105,7 @@ export async function signIn(options: SignInOptions): Promise<{ accessToken: str
   if (!code && !failed) {
     const verifier = random();
     const state = random();
-    sessionStorage.setItem(PKCE_KEY, JSON.stringify({ verifier, state, redirectUri }));
+    sessionStorage.setItem(PKCE_KEY, JSON.stringify({ verifier, state, redirectUri, page: options.redirectUri ? null : here() }));
     const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier));
     const url = new URL("/oauth2/auth", issuer);
     url.search = new URLSearchParams({
@@ -122,6 +127,8 @@ export async function signIn(options: SignInOptions): Promise<{ accessToken: str
   for (const name of ["code", "state", "scope", "error", "error_description"]) query.delete(name);
   history.replaceState(null, "", location.pathname + (query.size ? `?${query}` : ""));
   if (!saved || returned !== saved.state) throw new Error("Sign-in rejected: state does not match");
+  // The exact shape we saved: a path on this site, never another address.
+  if (typeof saved.page === "string" && /^\/(?![/\\])/.test(saved.page)) history.replaceState(null, "", saved.page);
   if (failed) throw new Error(`Sign-in failed: ${failed}`);
 
   const response = await (options.fetch ?? fetch)(new URL("/oauth2/token", issuer), {

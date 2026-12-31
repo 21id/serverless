@@ -1,13 +1,17 @@
+import { mkdirSync, statfsSync } from "node:fs";
 import { join } from "node:path";
 import { errorResponse, RpcError } from "./errors.ts";
 import { blockList, startEgress, type EgressOptions } from "./egress.ts";
-import { bearer, forwardHeaders, readJsonBody, readLimited } from "./http.ts";
-import { Releases } from "./releases.ts";
+import { bearer, forwardHeaders, readJsonBody, readLimited, sameSecret } from "./http.ts";
+import { addressKey, concurrency, gate, rateLimiter } from "./limits.ts";
+import { PREVIEW_COOKIE, PREVIEW_PARAM, previewExpiry } from "./preview.ts";
+import { erasedError, Releases } from "./releases.ts";
 import { DOCS_ORIGIN, PORTAL_ORIGIN, retryPage, serveStatic, staticHeaders } from "./static.ts";
-import { AppStore } from "./store.ts";
+import { AppStore, type Store } from "./store.ts";
 import { Supervisor, type Runner } from "./supervisor.ts";
 import { ARCHIVE_LIMITS } from "./tar.ts";
 import { webAppClient, type HostedApp, type WebApp } from "./webapp.ts";
+import { isDataPath, serveWidget, WIDGET_DATA_BYTES } from "./widgets.ts";
 
 export type { Runner } from "./supervisor.ts";
 export type { HostedApp, WebApp } from "./webapp.ts";
@@ -31,14 +35,32 @@ export interface HostOptions {
   /** The only web origin whose pages may call the deploy API (the docs studio). */
   docsOrigin?: string;
   deployHost?: string;
+  /** Short name of our own app that answers on the apps domain itself. */
+  directorySlug?: string;
   /** Where containers reach the internal and proxy listeners. */
   containerHost?: string;
   listen?: { public?: number; internal?: number; proxy?: number; hostname?: string };
   maxRunning?: number;
   idleMs?: number;
   apiTimeoutMs?: number;
+  widgetTimeoutMs?: number;
+  /** Extra certificate authority for external backends; tests only. */
+  externalCa?: string;
   dbTimeoutMs?: number;
   requestsPerMinute?: number;
+  rpcPerMinute?: number;
+  deploysPerMinute?: number;
+  /** Disk all apps of one owner may use. */
+  ownerBytes?: number;
+  /** Deploys are refused when the data volume has less than this free. */
+  minFreeBytes?: number;
+  /** The databases; by default processes of this host (development and tests). */
+  store?: Store;
+  /**
+   * Addresses of the trusted reverse proxy. Set in production: only these may visit apps,
+   * anyone else reaches the token-protected routes alone.
+   */
+  edgePeers?: () => Promise<string[]>;
   egress?: Pick<EgressOptions, "resolve" | "dial" | "connectionsPerMinute" | "bytesPerMinute">;
   egressBlock?: string[];
   now?: () => number;
@@ -51,10 +73,17 @@ export async function startHost(options: HostOptions) {
   const hostname = options.listen?.hostname ?? "0.0.0.0";
   const now = options.now ?? Date.now;
   const docsOrigin = options.docsOrigin ?? DOCS_ORIGIN;
+  // The portal itself also runs inside Telegram, and every page above the frame is checked.
+  const widgetAncestors = [
+    options.portalOrigin ?? PORTAL_ORIGIN,
+    `https://${appsDomain}`,
+    ...["web", "webk", "webz"].map((name) => `https://${name}.telegram.org`),
+  ];
   const pageHeaders = staticHeaders(options.portalOrigin ?? PORTAL_ORIGIN);
   const web = webAppClient(options.webApp, options.runtimeToken);
   const releases = new Releases(options.dataDir, options.secretKey);
-  const store = new AppStore(options.dataDir, { timeoutMs: options.dbTimeoutMs });
+  const store = options.store ?? new AppStore(options.dataDir, { timeoutMs: options.dbTimeoutMs });
+  mkdirSync(options.dataDir, { recursive: true, mode: 0o700 });
   const ports = { internal: 0, proxy: 0 };
 
   const supervisor = new Supervisor({
@@ -82,7 +111,8 @@ export async function startHost(options: HostOptions) {
   let names = new Map<string, string>();
   let loaded = false;
   async function refresh() {
-    const items = await web.apps();
+    // web-app may still list an erased app: the tombstone wins.
+    const items = (await web.apps()).filter((a) => !releases.erased(a.id));
     const nextApps = new Map(items.map((a) => [a.id, a]));
     const nextNames = new Map<string, string>();
     for (const app of items) {
@@ -91,6 +121,10 @@ export async function startHost(options: HostOptions) {
     // Our own names are assigned last so a custom domain can never shadow them.
     for (const app of items) nextNames.set(`${app.slug}.${appsDomain}`, app.id);
     nextNames.delete(deployHost);
+    const directory = options.directorySlug && nextNames.get(`${options.directorySlug}.${appsDomain}`);
+    // Never from a custom domain: only our configuration gives the apex away.
+    if (directory) nextNames.set(appsDomain, directory);
+    else nextNames.delete(appsDomain);
     for (const [id, app] of apps) {
       const next = nextApps.get(id);
       if (app.status !== "suspended" && (!next || next.status === "suspended")) void supervisor.stop(id);
@@ -110,20 +144,24 @@ export async function startHost(options: HostOptions) {
     return loaded;
   }
 
+  const tenant = (app: HostedApp) => ({ owner: app.owner, listed: app.listed });
+
   function lookup(host: string): HostedApp | undefined {
     const app = apps.get(names.get(host) ?? "");
     return app && app.status !== "suspended" ? app : undefined;
   }
 
   // Calls from the edge to an app's own server.
-  const rates = new Map<string, { minute: number; count: number }>();
-  const active = new Map<string, number>();
+  const allow = rateLimiter(now);
+  const hold = concurrency();
   const requests = new Map<string, { day: number; count: number }>();
 
-  async function invoke(appId: string, path: string, init: { method: string; headers: Headers; body?: Uint8Array<ArrayBuffer> }, timeoutMs: number) {
-    const dir = releases.activeDir(appId);
+  async function invoke(app: HostedApp, path: string, init: { method: string; headers: Headers; body?: Uint8Array<ArrayBuffer> }, timeoutMs: number) {
+    const dir = releases.activeDir(app.id);
     if (!dir || !(await Bun.file(join(dir, "server.js")).exists())) throw new RpcError(404, "not_found", "This app has no server");
-    return supervisor.with(appId, async (address) => {
+    // Checked with nothing awaited before the container is asked for: an erase cannot slip in between.
+    if (releases.erased(app.id)) throw new RpcError(404, "not_found", "Unknown application");
+    return supervisor.with(app.id, tenant(app), async (address) => {
       let response: Response;
       let body: Uint8Array<ArrayBuffer>;
       try {
@@ -143,8 +181,8 @@ export async function startHost(options: HostOptions) {
         throw new RpcError(502, "app_failed", "The app failed to answer");
       }
       const headers = forwardHeaders(response.headers);
-      // A cookie for the parent domain would reach every other app.
-      const cookies = headers.getSetCookie().filter((c) => !/;\s*domain\s*=/i.test(c));
+      // Apps share the site 21app.uz: only host-bound cookies cannot be planted by a neighbour.
+      const cookies = headers.getSetCookie().filter((c) => c.startsWith("__Host-") && !c.startsWith(PREVIEW_COOKIE));
       headers.delete("set-cookie");
       for (const cookie of cookies) headers.append("set-cookie", cookie);
       headers.set("x-content-type-options", "nosniff");
@@ -153,30 +191,34 @@ export async function startHost(options: HostOptions) {
     });
   }
 
-  function allow(who: string, limit: number): boolean {
-    const minute = Math.floor(now() / 60_000);
-    let rate = rates.get(who);
-    if (rate?.minute !== minute) {
-      if (rates.size > 10_000) rates.clear();
-      rates.set(who, (rate = { minute, count: 0 }));
-    }
-    return ++rate.count <= limit;
-  }
-
   async function api(app: HostedApp, host: string, request: Request, url: URL, ip: string): Promise<Response> {
     // Caddy appends the address it saw, so the last entry cannot be forged.
     const client = request.headers.get("x-forwarded-for")?.split(",").at(-1)?.trim() || ip;
     const limit = options.requestsPerMinute ?? 60;
-    // A bearer value is chosen by the caller, so the address has a wider cap of its own.
+    // A bearer value is chosen by the caller, so the address is checked first, with a wider cap.
     const session = request.headers.get("authorization");
-    if (!allow(`${app.id} ${session ?? client}`, limit) || (session && !allow(`${app.id} ip ${client}`, limit * 10))) {
+    const address = `${app.id} ip ${addressKey(client)}`;
+    if (!allow(address, session ? limit * 10 : limit) || (session && !allow(`${app.id} ${Bun.hash(session)}`, limit))) {
       throw new RpcError(429, "rate_limited", "Too many requests", { retry_after: 60 });
     }
-    if ((active.get(app.id) ?? 0) >= 20) throw new RpcError(503, "busy", "The app is busy", { retry_after: 1 });
-    active.set(app.id, (active.get(app.id) ?? 0) + 1);
+    // Bodies and answers are buffered, so the total is capped as well as each app.
+    const busy = new RpcError(503, "busy", "The app is busy", { retry_after: 1 });
+    const own = hold(`api ${app.id}`, 20);
+    if (!own) throw busy;
+    const total = hold("api", 40);
+    if (!total) {
+      own();
+      throw busy;
+    }
     try {
       const body = await readLimited(request, API_BODY);
       const headers = forwardHeaders(request.headers);
+      // Neither the preview token nor a cookie a neighbour app could have set reaches the app.
+      const cookies = (headers.get("cookie") ?? "")
+        .split(/;\s*/)
+        .filter((c) => c.startsWith("__Host-") && !c.startsWith(PREVIEW_COOKIE));
+      if (cookies.length) headers.set("cookie", cookies.join("; "));
+      else headers.delete("cookie");
       headers.set("host", host);
       headers.set("x-forwarded-host", host);
       headers.set("x-forwarded-proto", "https");
@@ -184,9 +226,100 @@ export async function startHost(options: HostOptions) {
       const day = Math.floor(now() / 86_400_000);
       const used = requests.get(app.id);
       requests.set(app.id, { day, count: used?.day === day ? used.count + 1 : 1 });
-      return await invoke(app.id, url.pathname + url.search, { method: request.method, headers, body }, options.apiTimeoutMs ?? 10_000);
+      return await invoke(app, url.pathname + url.search, { method: request.method, headers, body }, options.apiTimeoutMs ?? 10_000);
     } finally {
-      active.set(app.id, active.get(app.id)! - 1);
+      own();
+      total();
+    }
+  }
+
+  // One-time proxy passwords of calls to external backends, so the egress guard counts them for the app.
+  const callers = new Map<string, string>();
+
+  /** Data of one widget from the app's own server, with what web-app allows it and nothing else. */
+  async function widgetData(app: HostedApp, body: Record<string, unknown>): Promise<unknown> {
+    const { key, path, authorization, lang } = body;
+    if (!isDataPath(path) || typeof key !== "string" || typeof authorization !== "string" || typeof lang !== "string") {
+      throw new RpcError(422, "invalid_params", "Send key, path, authorization and lang");
+    }
+    const busy = new RpcError(503, "busy", "The app is busy", { retry_after: 2 });
+    const own = hold(`widget ${app.id}`, 4);
+    if (!own) throw busy;
+    const total = hold("widget", 12);
+    if (!total) {
+      own();
+      throw busy;
+    }
+    const failed = new RpcError(502, "widget_backend_failed", "The widget's server did not answer with data");
+    const headers = new Headers({ accept: "application/json", "accept-language": lang, authorization, "x-21id-widget": key });
+    const timeout = options.widgetTimeoutMs ?? 5_000;
+    try {
+      const response = app.external
+        ? await external(app, path, headers, timeout)
+        : await (headers.set("host", `${app.slug}.${appsDomain}`), invoke(app, path, { method: "GET", headers }, timeout));
+      if (response.status !== 200) throw failed;
+      const text = Buffer.from(await readLimited(response, WIDGET_DATA_BYTES)).toString("utf8");
+      return JSON.parse(text);
+    } catch (error) {
+      if ((error as Error).name === "TimeoutError" || (error instanceof RpcError && error.code === "timeout")) {
+        throw new RpcError(504, "widget_backend_timeout", "The widget's server did not answer in time");
+      }
+      if (error instanceof RpcError && error.code === "busy") throw error;
+      throw failed;
+    } finally {
+      own();
+      total();
+    }
+  }
+
+  /** An app that runs elsewhere, reached through our own egress proxy: it refuses private addresses. */
+  async function external(app: HostedApp, path: string, headers: Headers, timeout: number): Promise<Response> {
+    const origin = URL.canParse(app.external!) ? new URL(app.external!) : undefined;
+    if (!origin || origin.protocol !== "https:" || origin.port || origin.username || origin.password) {
+      throw new RpcError(502, "widget_backend_failed", "The app has no usable address");
+    }
+    const token = crypto.randomUUID();
+    callers.set(token, app.id);
+    try {
+      return await fetch(new URL(path, origin), {
+        headers,
+        redirect: "manual",
+        keepalive: false,
+        signal: AbortSignal.timeout(timeout),
+        proxy: `http://app:${token}@127.0.0.1:${ports.proxy}`,
+        ...(options.externalCa && { tls: { ca: options.externalCa } }),
+      });
+    } finally {
+      callers.delete(token);
+    }
+  }
+
+  const erasing = new Map<string, Promise<void>>();
+  /**
+   * Removes all data of an app, leaving a tombstone. Closes the app first, so that nothing can
+   * write while files go. Safe to repeat: what a failure or a crash left is removed next time.
+   */
+  function erase(appId: string): Promise<void> {
+    let running = erasing.get(appId);
+    if (!running) erasing.set(appId, (running = wipe(appId).finally(() => erasing.delete(appId))));
+    return running;
+  }
+  async function wipe(appId: string): Promise<void> {
+    try {
+      if (!releases.bury(appId)) return;
+      // No more visitors, custom domains, schedules or widgets.
+      apps.delete(appId);
+      for (const [name, id] of names) if (id === appId) names.delete(name);
+      requests.delete(appId);
+      await supervisor.stop(appId);
+      // The supervisor only logs a failed stop; here it must not pass for success.
+      await options.runner.stop(appId);
+      await store.erase(appId);
+      releases.remove(appId);
+      releases.erasedFully(appId);
+    } catch (error) {
+      console.error(`erase of ${appId} failed:`, (error as Error).message);
+      throw new RpcError(500, "erase_failed", "Not everything could be erased yet; repeat the request");
     }
   }
 
@@ -210,7 +343,7 @@ export async function startHost(options: HostOptions) {
     const used = requests.get(appId);
     return Response.json({
       running: supervisor.isRunning(appId),
-      ...store.sizes(appId),
+      ...(await store.sizes(appId)),
       static_bytes: staticBytes(releases.activeDir(appId)),
       versions: releases.state(appId).versions.length,
       requests_today: used?.day === Math.floor(now() / 86_400_000) ? used.count : 0,
@@ -218,7 +351,7 @@ export async function startHost(options: HostOptions) {
   }
 
   /** The deploy API, readable by the docs studio's pages and no other website. */
-  async function deployApi(request: Request, url: URL): Promise<Response> {
+  async function deployApi(request: Request, url: URL, client: string): Promise<Response> {
     const allowed = request.headers.get("origin") === docsOrigin;
     const preflight = request.method === "OPTIONS" && allowed;
     const response = preflight
@@ -230,7 +363,7 @@ export async function startHost(options: HostOptions) {
             "access-control-max-age": "600",
           },
         })
-      : await deploy(request, url).catch(errorResponse);
+      : await guardedDeploy(request, url, client).catch(errorResponse);
     response.headers.set("vary", "Origin");
     if (allowed) {
       response.headers.set("access-control-allow-origin", docsOrigin);
@@ -261,6 +394,67 @@ export async function startHost(options: HostOptions) {
     return attachment(Bun.file(releases.file(appId, version, path)), "application/octet-stream", path.slice(path.lastIndexOf("/") + 1));
   }
 
+  /** Limits apply before web-app is asked anything, so unsigned requests cost little. */
+  async function guardedDeploy(request: Request, url: URL, client: string): Promise<Response> {
+    if (!allow(`deploy ip ${addressKey(client)}`, options.requestsPerMinute ?? 120)) {
+      throw new RpcError(429, "rate_limited", "Too many requests", { retry_after: 60 });
+    }
+    if (bearer(request).length > 4096) throw new RpcError(401, "invalid_token", "Sign in with 21ID");
+    const release = hold("deploy api", 16);
+    if (!release) throw new RpcError(503, "busy", "The service is busy", { retry_after: 2 });
+    try {
+      return await deploy(request, url);
+    } finally {
+      release();
+    }
+  }
+
+  /** One deploy of an app at a time and two overall: each holds its archive in memory. */
+  async function publish(appId: string, request: Request, userId: string): Promise<Response> {
+    const busy = new RpcError(429, "rate_limited", "A deploy is already running or there were too many", { retry_after: 30 });
+    if (!allow(`publish ${appId}`, options.deploysPerMinute ?? 6)) throw busy;
+    const own = hold(`publish ${appId}`, 1);
+    if (!own) throw busy;
+    const total = hold("publish", 2);
+    try {
+      if (!total) throw busy;
+      const disk = statfsSync(options.dataDir);
+      if (disk.bavail * disk.bsize < (options.minFreeBytes ?? 1024 ** 3)) {
+        throw new RpcError(507, "storage_full", "The server is low on disk space; deploys are paused");
+      }
+      const owner = apps.get(appId)?.owner;
+      let used = 0;
+      for (const app of apps.values()) {
+        if (app.id !== appId && app.owner !== owner) continue;
+        const { db_bytes, kv_bytes } = await store.sizes(app.id);
+        used += releases.diskBytes(app.id) + db_bytes + kv_bytes;
+      }
+      if (used > (options.ownerBytes ?? 500 * 1024 * 1024)) {
+        throw new RpcError(413, "quota_exceeded", "Your applications use all the disk space allowed to one owner");
+      }
+      const archive = await readLimited(request, ARCHIVE_LIMITS.archive);
+      if (releases.erased(appId)) throw erasedError();
+      // Asked right before versions are removed: a widget approved a second ago is pinned too.
+      const known = await refresh().then(() => apps.get(appId), () => undefined);
+      const external = Boolean((known ?? apps.get(appId))?.external);
+      const { version, widgets } = releases.deploy(appId, archive, userId, { pinned: known && (known.pinned_deployments ?? []), external });
+      await supervisor.stop(appId);
+      const unregistered = await web.widgets({ app_id: appId, deployment: version.version, widgets }).then(
+        () => undefined,
+        (error: Error) => error.message,
+      );
+      await refresh().catch(() => {});
+      const slug = apps.get(appId)?.slug;
+      return Response.json(
+        { version: version.version, created_at: version.created_at, size: version.size, active: true, url: slug && !external ? `https://${slug}.${appsDomain}/` : null, widgets: widgets.map((w) => w.key), ...(widgets.length && unregistered && { widgets_error: unregistered }) },
+        { status: 201 },
+      );
+    } finally {
+      own();
+      total?.();
+    }
+  }
+
   // Deploy API for the CLI and the docs studio.
   async function deploy(request: Request, url: URL): Promise<Response> {
     const files = /^\/v1\/apps\/([0-9a-f-]{36})\/deployments\/([1-9]\d{0,8})\/(archive|files(?:\/.+)?)$/.exec(url.pathname);
@@ -287,19 +481,11 @@ export async function startHost(options: HostOptions) {
     if (!token) throw new RpcError(401, "invalid_token", "Sign in with 21ID");
     const grant = await web.authorize(token, appId, action);
     if (grant.allowed !== true) throw new RpcError(403, "forbidden", "You cannot manage this application");
+    if (releases.erased(appId)) throw erasedError();
 
     if (files) return versionFiles(appId, Number(files[2]), files[3]!);
 
-    if (resource === "deployments" && method === "POST") {
-      const version = releases.deploy(appId, await readLimited(request, ARCHIVE_LIMITS.archive), grant.user_id);
-      await supervisor.stop(appId);
-      await refresh().catch(() => {});
-      const slug = apps.get(appId)?.slug;
-      return Response.json(
-        { version: version.version, created_at: version.created_at, size: version.size, active: true, url: slug ? `https://${slug}.${appsDomain}/` : null },
-        { status: 201 },
-      );
-    }
+    if (resource === "deployments" && method === "POST") return publish(appId, request, grant.user_id);
     if (resource === "deployments" || resource === "rollback" || resource === "logs" || resource === "usage") {
       return inspect(appId, resource, request, url);
     }
@@ -311,36 +497,91 @@ export async function startHost(options: HostOptions) {
     return new Response(null, { status: 204 });
   }
 
+  /** Routes of web-app and our own jobs; each needs its token. */
+  async function privileged(request: Request, url: URL): Promise<Response | undefined> {
+    const token = bearer(request);
+    const requireToken = (expected: string | undefined, name: string) => {
+      if (!expected || !sameSecret(token, expected)) throw new RpcError(401, "invalid_token", `${name} token required`);
+    };
+    if (url.pathname === "/internal/refresh" && request.method === "POST") {
+      requireToken(options.runtimeToken, "Runtime");
+      await refresh();
+      return new Response(null, { status: 204 });
+    }
+    if (url.pathname === "/internal/domains" && request.method === "GET") {
+      requireToken(options.internalToken, "Internal");
+      await started();
+      return Response.json({ items: [...names.keys()].filter((n) => n !== appsDomain && !n.endsWith(`.${appsDomain}`)) });
+    }
+    // The full shape of an id: anything else is not a path below the data folder.
+    const whole = /^\/internal\/apps\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/.exec(url.pathname);
+    if (whole && request.method === "DELETE") {
+      requireToken(options.internalToken, "Internal");
+      await booted;
+      await erase(whole[1]!);
+      return new Response(null, { status: 204 });
+    }
+    const widget = /^\/internal\/apps\/([0-9a-f-]{36})\/widget$/.exec(url.pathname);
+    if (widget && request.method === "POST") {
+      requireToken(options.internalToken, "Internal");
+      await started();
+      const app = apps.get(widget[1]!);
+      if (!app || app.status === "suspended") throw new RpcError(404, "not_found", "Unknown application");
+      return Response.json({ data: await widgetData(app, await readJsonBody(request, 16_384)) });
+    }
+    const owner = /^\/internal\/apps\/([0-9a-f-]{36})\/(deployments|rollback|logs|usage)$/.exec(url.pathname);
+    if (!owner) return;
+    requireToken(options.internalToken, "Internal");
+    const [, appId = "", resource] = owner;
+    if (request.method !== (resource === "rollback" ? "POST" : "GET")) throw new RpcError(405, "method_not_allowed", "Method not allowed");
+    if (!apps.has(appId)) throw new RpcError(404, "not_found", "Unknown application");
+    return inspect(appId, resource as Parameters<typeof inspect>[1], request, url);
+  }
+
+  /**
+   * An app that is not listed is served only with a preview token from web-app: taken from
+   * the launch address once, then kept in a cookie of this app alone.
+   */
+  function preview(app: HostedApp, request: Request, url: URL): Response | undefined {
+    const offered = request.method === "GET" ? url.searchParams.get(PREVIEW_PARAM) : null;
+    if (offered !== null) {
+      const expires = previewExpiry(options.runtimeToken, app.id, offered, now());
+      if (!expires) return new Response("Not found", { status: 404 });
+      url.searchParams.delete(PREVIEW_PARAM);
+      return new Response(null, {
+        status: 302,
+        headers: {
+          location: url.pathname.replace(/^\/+/, "/") + url.search,
+          // Partitioned: the app usually runs in the portal's frame, a third-party context.
+          "set-cookie": `${PREVIEW_COOKIE}=${offered}; Path=/; Secure; HttpOnly; SameSite=None; Partitioned; Max-Age=${expires - Math.floor(now() / 1000)}`,
+          "cache-control": "no-store",
+        },
+      });
+    }
+    const kept = (request.headers.get("cookie") ?? "").split(/;\s*/).find((c) => c.startsWith(`${PREVIEW_COOKIE}=`));
+    if (!kept || !previewExpiry(options.runtimeToken, app.id, kept.slice(PREVIEW_COOKIE.length + 1), now())) {
+      return new Response("Not found", { status: 404 });
+    }
+  }
+
   async function edge(request: Request, ip: string): Promise<Response> {
     const url = new URL(request.url);
     const host = (request.headers.get("host") ?? "").toLowerCase().replace(/:\d+$/, "").replace(/\.$/, "");
+    const fromProxy = !options.edgePeers || (await options.edgePeers()).includes(ip.replace(/^::ffff:/, ""));
     if (url.pathname.startsWith("/internal/")) {
-      if (url.pathname === "/internal/ask" && request.method === "GET") {
+      if (fromProxy && url.pathname === "/internal/ask" && request.method === "GET") {
         await started();
         const domain = url.searchParams.get("domain")?.toLowerCase() ?? "";
         return new Response(null, { status: domain === deployHost || lookup(domain) ? 200 : 404 });
       }
-      if (url.pathname === "/internal/refresh" && request.method === "POST") {
-        if (bearer(request) !== options.runtimeToken) throw new RpcError(401, "invalid_token", "Runtime token required");
-        await refresh();
-        return new Response(null, { status: 204 });
-      }
-      if (url.pathname === "/internal/traefik" && request.method === "GET") return Response.json(traefikConfig([...names.keys()], appsDomain));
-      const owner = /^\/internal\/apps\/([0-9a-f-]{36})\/(deployments|rollback|logs|usage)$/.exec(url.pathname);
-      if (owner) {
-        if (!options.internalToken || bearer(request) !== options.internalToken) {
-          throw new RpcError(401, "invalid_token", "Internal token required");
-        }
-        const [, appId = "", resource] = owner;
-        if (request.method !== (resource === "rollback" ? "POST" : "GET")) throw new RpcError(405, "method_not_allowed", "Method not allowed");
-        if (!apps.has(appId)) throw new RpcError(404, "not_found", "Unknown application");
-        return inspect(appId, resource as Parameters<typeof inspect>[1], request, url);
-      }
-      throw new RpcError(404, "not_found", "Not found");
+      return (await privileged(request, url)) ?? new Response("Not found", { status: 404 });
     }
+    // App containers and other containers on our networks must come through the proxy too.
+    if (!fromProxy) return new Response("Not found", { status: 404 });
     if (host === deployHost) {
       await booted;
-      return deployApi(request, url);
+      const client = request.headers.get("x-forwarded-for")?.split(",").at(-1)?.trim() || ip;
+      return deployApi(request, url, client);
     }
     const page = request.method === "GET" && (request.headers.get("accept")?.includes("text/html") ?? false);
     if (!(await started())) {
@@ -348,7 +589,23 @@ export async function startHost(options: HostOptions) {
       throw new RpcError(503, "starting", "The service is starting", { retry_after: 2 });
     }
     const app = lookup(host);
-    if (!app || url.pathname === "/_21id" || url.pathname.startsWith("/_21id/")) return new Response("Not found", { status: 404 });
+    if (!app) return new Response("Not found", { status: 404 });
+    if (url.pathname === "/_21id" || url.pathname.startsWith("/_21id/")) {
+      return serveWidget(request, url.pathname, (request.headers.get("host") ?? "").toLowerCase(), {
+        ancestors: widgetAncestors,
+        version(version, token) {
+          const allowed = token
+            ? Boolean(previewExpiry(options.runtimeToken, `${app.id}|widget`, token, now()))
+            : app.widget_deployments?.includes(version);
+          return allowed ? releases.versionDir(app.id, version) : null;
+        },
+      });
+    }
+    if (app.external) return new Response("Not found", { status: 404 });
+    if (!app.listed) {
+      const refused = preview(app, request, url);
+      if (refused) return refused;
+    }
     if (url.pathname === "/api" || url.pathname.startsWith("/api/")) {
       try {
         return await api(app, host, request, url, ip);
@@ -366,6 +623,19 @@ export async function startHost(options: HostOptions) {
   async function internal(request: Request): Promise<Response> {
     const appId = supervisor.appOf(bearer(request));
     if (!appId) throw new RpcError(401, "invalid_token", "Unknown container token");
+    // Checked before the body is read, so a flood costs no memory.
+    const tooMany = new RpcError(429, "rate_limited", "Too many calls from this app", { retry_after: 1 });
+    if (!allow(`rpc ${appId}`, options.rpcPerMinute ?? 1200)) throw tooMany;
+    const release = hold(`rpc ${appId}`, 8);
+    if (!release) throw tooMany;
+    try {
+      return await serveContainer(appId, request);
+    } finally {
+      release();
+    }
+  }
+
+  async function serveContainer(appId: string, request: Request): Promise<Response> {
     const { pathname } = new URL(request.url);
     if (pathname === "/bundle" && request.method === "GET") {
       const dir = releases.activeDir(appId);
@@ -377,6 +647,8 @@ export async function startHost(options: HostOptions) {
     if (pathname === "/log") {
       const entries = Array.isArray(body.entries) ? body.entries.slice(0, 100) : [];
       for (const entry of entries as { level?: unknown; message?: unknown }[]) {
+        // Every line is a synchronous write on the thread that serves all apps.
+        if (!allow(`log ${appId}`, 600)) break;
         releases.log(appId, String(entry?.level ?? "info"), String(entry?.message ?? ""));
       }
       return new Response(null, { status: 204 });
@@ -400,6 +672,8 @@ export async function startHost(options: HostOptions) {
         params: p.params ?? {},
       });
     } else {
+      // The body was read after the token was checked: the app may have been erased meanwhile.
+      if (releases.erased(appId)) throw erasedError();
       result = await store.call(appId, method, p);
     }
     return Response.json({ result });
@@ -423,7 +697,7 @@ export async function startHost(options: HostOptions) {
     {
       ...options.egress,
       blocked: blockList(options.egressBlock ?? []),
-      authenticate: (token) => supervisor.appOf(token),
+      authenticate: (token) => supervisor.appOf(token) ?? callers.get(token),
       log: (appId, host, allowed) => releases.log(appId, "egress", `${allowed ? "" : "blocked "}${host}`),
     },
     { port: options.listen?.proxy ?? 3128, hostname },
@@ -433,11 +707,14 @@ export async function startHost(options: HostOptions) {
   // Schedules: one run at a time per entry, 60 s each.
   const fired = new Map<string, number>();
   const busy = new Set<string>();
+  // Schedules of all apps hold at most two containers, leaving the rest for visitors.
+  const scheduled = gate(Math.min(2, options.maxRunning ?? 5));
   async function tick(date = new Date(now())) {
     const minute = Math.floor(date.getTime() / 60_000);
     const runs: Promise<void>[] = [];
     for (const app of apps.values()) {
-      if (app.status === "suspended") continue;
+      // Only reviewed, visible apps run unattended.
+      if (app.status === "suspended" || !app.listed) continue;
       releases.schedules(app.id).forEach((schedule, index) => {
         const key = `${app.id} ${index}`;
         if (!schedule.match.matches(date) || fired.get(key) === minute || busy.has(key)) return;
@@ -445,7 +722,7 @@ export async function startHost(options: HostOptions) {
         busy.add(key);
         const headers = new Headers({ host: `${app.slug}.${appsDomain}`, "x-21id-schedule": schedule.cron });
         runs.push(
-          invoke(app.id, schedule.path, { method: "POST", headers }, 60_000)
+          scheduled(() => invoke(app, schedule.path, { method: "POST", headers }, 60_000))
             .then((response) => {
               if (!response.ok) releases.log(app.id, "error", `schedule ${schedule.path} answered ${response.status}`);
             })
@@ -458,12 +735,18 @@ export async function startHost(options: HostOptions) {
   }
 
   await supervisor.reset().catch(warn("runner reset"));
+  // Erases cut short by a crash, also retried below in case the databases or Docker were not ready.
+  const finishErasing = async () => {
+    for (const appId of releases.unfinished()) await erase(appId).catch(() => {});
+  };
+  await finishErasing();
   release();
   await started();
   const timers = [
     setInterval(() => refresh().catch(warn("app list refresh")), 30_000),
     setInterval(() => supervisor.sweep().catch(warn("idle sweep")), 15_000),
     setInterval(() => tick().catch(warn("schedules")), 10_000),
+    setInterval(() => finishErasing(), 60_000),
   ];
 
   return {
@@ -480,24 +763,6 @@ export async function startHost(options: HostOptions) {
       internalServer.stop(true);
       egress.stop();
       store.close();
-    },
-  };
-}
-
-/** TLS passthrough for verified custom domains only, so no other route on the proxy can be taken over. */
-function traefikConfig(names: string[], appsDomain: string) {
-  const custom = names.filter((n) => /^[a-z0-9.-]+$/.test(n) && n !== appsDomain && !n.endsWith(`.${appsDomain}`)).sort();
-  if (!custom.length) return {};
-  return {
-    tcp: {
-      routers: {
-        "21id-custom-domains": {
-          entryPoints: ["websecure"],
-          rule: custom.map((n) => `HostSNI(\`${n}\`)`).join(" || "),
-          service: "21id-caddy@file",
-          tls: { passthrough: true },
-        },
-      },
     },
   };
 }

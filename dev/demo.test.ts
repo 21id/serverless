@@ -1,5 +1,5 @@
 import { expect, test } from "bun:test";
-import { hostEnv, webEnv, type State } from "./demo.ts";
+import { hostEnv, webEnv, type State } from "./demo-env.ts";
 
 // The docs studio calls both APIs from the browser: without this origin CORS blocks it.
 test("web-app and the host allow the origin the demo docs are served from", () => {

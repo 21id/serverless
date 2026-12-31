@@ -1,6 +1,7 @@
-import { mkdirSync, readFileSync, statSync } from "node:fs";
+import { mkdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { RpcError } from "./errors.ts";
+import { gate } from "./limits.ts";
 
 export { RpcError } from "./errors.ts";
 export { LIMITS } from "./sql.ts";
@@ -27,35 +28,96 @@ interface Worker {
   idle?: ReturnType<typeof setTimeout>;
 }
 
+/** What the host needs from the databases, in this process or in the sql service. */
+export interface Store {
+  call(appId: string, method: string, params: Record<string, unknown>): Promise<unknown>;
+  sizes(appId: string): { db_bytes: number; kv_bytes: number } | Promise<{ db_bytes: number; kv_bytes: number }>;
+  /** Removes the databases of an app for good; later calls for it are refused. */
+  erase(appId: string): Promise<void>;
+  close(): void;
+}
+
 interface StoreOptions {
   timeoutMs?: number;
   maxRssBytes?: number;
+  /** Calls one app may have waiting. */
+  maxQueued?: number;
+  /** Query time one app may use per minute. */
+  msPerMinute?: number;
+  /** Queries of all apps running at once. */
+  maxActive?: number;
+  maxProcesses?: number;
+  now?: () => number;
   /** The database process to run; tests replace it. */
   script?: string;
 }
 
 /** Per-app SQLite and KV, each app served by its own killable process. */
-export class AppStore {
+export class AppStore implements Store {
   #workers = new Map<string, Worker>();
   #queues = new Map<string, Promise<unknown>>();
   /** Killed processes that have not exited yet and may still hold SQLite locks. */
   #exiting = new Map<string, Promise<unknown>>();
   #next = 0;
+  #erased = new Set<string>();
+  #queued = new Map<string, number>();
+  #used = new Map<string, { minute: number; ms: number }>();
+  #turn: ReturnType<typeof gate>;
   constructor(
     private dataDir: string,
     private options: StoreOptions = {},
-  ) {}
+  ) {
+    this.#turn = gate(options.maxActive ?? 2);
+  }
+
+  #budget(appId: string) {
+    const minute = Math.floor((this.options.now ?? Date.now)() / 60_000);
+    let used = this.#used.get(appId);
+    if (used?.minute !== minute) this.#used.set(appId, (used = { minute, ms: 0 }));
+    return used;
+  }
 
   call(appId: string, method: string, params: Record<string, unknown>): Promise<unknown> {
     appDir(this.dataDir, appId);
-    const result = (this.#queues.get(appId) ?? Promise.resolve()).then(() => this.#send(appId, method, params));
-    this.#queues.set(appId, result.catch(() => {}));
+    if (this.#erased.has(appId)) return Promise.reject(new RpcError(410, "app_erased", "This application was erased"));
+    const queued = this.#queued.get(appId) ?? 0;
+    if (queued >= (this.options.maxQueued ?? 16)) {
+      return Promise.reject(new RpcError(429, "db_busy", "Too many database calls at once", { retry_after: 1 }));
+    }
+    this.#queued.set(appId, queued + 1);
+    const result = (this.#queues.get(appId) ?? Promise.resolve()).then(() =>
+      this.#turn(async () => {
+        const budget = this.#budget(appId);
+        if (budget.ms >= (this.options.msPerMinute ?? 10_000)) {
+          throw new RpcError(429, "db_busy", "This app used its database time for this minute", { retry_after: 60 });
+        }
+        const started = performance.now();
+        try {
+          return await this.#send(appId, method, params);
+        } finally {
+          budget.ms += performance.now() - started;
+        }
+      }),
+    );
+    this.#queues.set(
+      appId,
+      result.catch(() => {}).finally(() => this.#queued.set(appId, (this.#queued.get(appId) ?? 1) - 1)),
+    );
     return result;
   }
 
   #worker(appId: string): Worker {
     let worker = this.#workers.get(appId);
-    if (worker) return worker;
+    if (worker) {
+      // Most recently used goes last.
+      this.#workers.delete(appId);
+      this.#workers.set(appId, worker);
+      return worker;
+    }
+    for (const [id, idle] of this.#workers) {
+      if (this.#workers.size < (this.options.maxProcesses ?? 6)) break;
+      if (!idle.pending.size) this.#kill(id, idle);
+    }
     const dir = appDir(this.dataDir, appId);
     mkdirSync(dir, { recursive: true, mode: 0o700 });
     const pending = new Map<number, Pending>();
@@ -109,7 +171,7 @@ export class AppStore {
     const watch =
       process.platform === "linux"
         ? setInterval(() => {
-            if (rss(worker.process.pid) > (this.options.maxRssBytes ?? 256 * 1024 * 1024)) {
+            if (rss(worker.process.pid) > (this.options.maxRssBytes ?? 128 * 1024 * 1024)) {
               kill(new RpcError(413, "result_too_large", "The query used too much memory"));
             }
           }, 20)
@@ -146,6 +208,21 @@ export class AppStore {
       }
     };
     return { db_bytes: size("db.sqlite"), kv_bytes: size("kv.sqlite") };
+  }
+
+  async erase(appId: string): Promise<void> {
+    const dir = appDir(this.dataDir, appId);
+    this.#erased.add(appId);
+    // Calls accepted before this one run to their end; then their process goes, and only then the files.
+    await this.#queues.get(appId);
+    const worker = this.#workers.get(appId);
+    if (worker) this.#kill(appId, worker);
+    await this.#exiting.get(appId);
+    // Removes a link itself, never what it points to.
+    rmSync(dir, { recursive: true, force: true });
+    this.#queues.delete(appId);
+    this.#queued.delete(appId);
+    this.#used.delete(appId);
   }
 
   close() {

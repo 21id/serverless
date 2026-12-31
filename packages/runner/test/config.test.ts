@@ -3,7 +3,7 @@ import { hostConfig } from "../../host/src/config.ts";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { containerSpec, docker, runnerConfig, runnerHandler } from "../src/index.ts";
+import { checkEngine, containerSpec, docker, runnerConfig, runnerHandler } from "../src/index.ts";
 
 const strong = (c: string) => `${c}-4f9a0c7e1b8d2356aa90cc13ef7b4d68`;
 const lan = { eth0: [{ address: "172.20.0.2" }] } as never;
@@ -39,6 +39,7 @@ describe("host start checks", () => {
     RUNNER_URL: "http://runner:7000",
     WEB_APP_URL: "http://web:8000",
     EGRESS_BLOCK: "93.184.216.34",
+    SQL_SOCKET: "/run/21id/sql.sock",
   };
   const inside = async () => ["172.20.0.3"];
   test("accepts a sound setup", async () => expect((await hostConfig(env, inside)).maxRunning).toBe(5));
@@ -51,6 +52,7 @@ describe("host start checks", () => {
     ["plain http portal", { PORTAL_ORIGIN: "http://portal.example" }],
     ["portal with a path", { PORTAL_ORIGIN: "https://app.21id.uz/; script-src *" }],
     ["no egress block", { EGRESS_BLOCK: "" }],
+    ["databases inside the host", { SQL_SOCKET: "" }],
     ["public runner address", { RUNNER_URL: "http://93.184.216.34:7000" }],
   ])("refuses %s", async (_, change) => {
     await expect(hostConfig({ ...env, ...change }, inside)).rejects.toThrow();
@@ -97,4 +99,11 @@ test("refuses to start when runsc is not installed", async () => {
   await expect(docker({ runtime: "runsc", hostContainer: "h", production: true, socket }).check()).rejects.toThrow("runsc");
   daemon.stop(true);
   rmSync(dir, { recursive: true });
+});
+
+test("refuses an engine that cannot isolate", () => {
+  const runsc = (runtimeArgs?: string[]) => ({ runsc: { runtimeArgs } });
+  expect(() => checkEngine({ ServerVersion: "27.5.1", Runtimes: runsc() }, "runsc")).toThrow("28");
+  expect(() => checkEngine({ ServerVersion: "29.1.0", Runtimes: runsc(["--network=host"]) }, "runsc")).toThrow("network");
+  expect(() => checkEngine({ ServerVersion: "28.0.0", Runtimes: runsc(["--platform=systrap"]) }, "runsc")).not.toThrow();
 });

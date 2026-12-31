@@ -1,5 +1,6 @@
 {
   "ignore": [
+    { "file": "packages/host/test/fixtures/hostile-widget/**", "rule": "font", "reason": "A deliberately hostile widget the sandbox tests run; its text is an attack, not a page" },
     { "file": "examples/starter/**", "reason": "A neutral template for students' own apps, not a 21ID page" }
   ]
 }

@@ -9,7 +9,9 @@ import { APP_A, APP_B, bundle } from "../../host/test/helpers.ts";
 const run = test.skipIf(!process.env.INTEGRATION);
 const HOST = "21id-test-host";
 const PREFIX = "21id-test-app-";
-const engine = docker({ runtime: "runc", hostContainer: HOST, production: true, prefix: PREFIX });
+// RUNTIME=runsc on a server with gVisor checks the production isolation.
+const RUNTIME = process.env.RUNTIME || "runc";
+const engine = docker({ runtime: RUNTIME, hostContainer: HOST, production: true, prefix: PREFIX });
 const sh = (...args: string[]) => {
   const result = Bun.spawnSync(["docker", ...args]);
   if (result.exitCode) throw new Error(result.stderr.toString());
@@ -39,6 +41,10 @@ export default {
       direct: await tcp("1.1.1.1", 80),
       metadata: await attempt("http://169.254.169.254/"),
       neighbour: await tcp(url.searchParams.get("other"), 3000),
+      // The server's own network gateway must not answer either.
+      gateway: await tcp(url.searchParams.get("gateway"), Number(url.searchParams.get("port"))),
+      gvisor: (await import("node:os")).release().includes("gvisor"),
+      publicListener: await attempt("http://host.internal:8080/", { headers: { host: "app1.21app.uz" }, proxy: "" }),
     });
   },
 };`;
@@ -46,20 +52,24 @@ export default {
 let web: ReturnType<typeof Bun.serve>;
 let runner: ReturnType<typeof Bun.serve>;
 let url: string;
+let gateway: string;
 
 beforeAll(async () => {
   if (!process.env.INTEGRATION) return;
-  const apps = [APP_A, APP_B].map((id, i) => ({ id, slug: `app${i}`, status: "approved", hidden: false, domains: [] }));
+  const apps = [APP_A, APP_B].map((id, i) => ({ id, slug: `app${i}`, status: "approved", hidden: false, listed: true, owner: `owner${i}`, domains: [] }));
   web = Bun.serve({
     port: 0,
     fetch: (r) => Response.json(new URL(r.url).pathname.endsWith("/apps") ? { items: apps } : { allowed: true, user_id: "u" }),
   });
   runner = Bun.serve({ port: 0, fetch: runnerHandler("runner-token", engine) });
+  gateway = sh("network", "inspect", "bridge", "-f", "{{(index .IPAM.Config 0).Gateway}}");
   await engine.check();
   const packages = join(import.meta.dir, "../..");
   const env = {
     NODE_ENV: "development",
     DATA_DIR: "/tmp/data",
+    // Only the runner's address may visit: an app is not the proxy.
+    EDGE_PROXY: "edge.test",
     SECRETS_KEY: Buffer.alloc(32, 1).toString("base64"),
     MINI_RUNTIME_TOKEN: "runtime-token",
     RUNNER_TOKEN: "runner-token",
@@ -68,7 +78,7 @@ beforeAll(async () => {
     WEB_APP_URL: `http://host.docker.internal:${web.port}`,
   };
   sh(
-    "run", "-d", "--rm", "--name", HOST, "--add-host", "host.docker.internal:host-gateway",
+    "run", "-d", "--rm", "--name", HOST, "--add-host", "host.docker.internal:host-gateway", "--add-host", `edge.test:${gateway}`,
     "-p", "127.0.0.1::8080", "-v", `${packages}:/srv/packages:ro`,
     ...Object.entries(env).flatMap(([k, v]) => ["-e", `${k}=${v}`]),
     IMAGE, "bun", "/srv/packages/host/src/main.ts",
@@ -101,7 +111,7 @@ run(
       expect(deployed.status).toBe(201);
     }
     const call = async (i: number, other: string) => {
-      const response = await fetch(`${url}/api/x?other=${other}`, { headers: { host: `app${i}.21app.uz` } });
+      const response = await fetch(`${url}/api/x?other=${other}&gateway=${gateway}&port=${runner.port}`, { headers: { host: `app${i}.21app.uz` } });
       if (!response.ok) throw new Error(`${response.status} ${await response.text()}\n${sh("logs", HOST)}`);
       return response.json();
     };
@@ -113,6 +123,9 @@ run(
       direct: "unreachable",
       metadata: 403,
       neighbour: "unreachable",
+      gateway: "unreachable",
+      gvisor: RUNTIME === "runsc",
+      publicListener: 404,
     });
     expect((await engine.list()).map((c) => c.appId).sort()).toEqual([APP_A, APP_B]);
     expect(await engine.stats()).toHaveLength(2);

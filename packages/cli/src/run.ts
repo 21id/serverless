@@ -1,12 +1,15 @@
 import { resolve } from "node:path";
 import { parseArgs } from "node:util";
 import { tarGz } from "@21id/host/tar";
+import pkg from "../package.json" with { type: "json" };
 import { call, login, logout, origins, parseOrigin } from "./auth.ts";
 import { build, LIMITS, sourceFiles, type BuildResult } from "./build.ts";
 import { CliError, DEFAULT_ORIGINS, defaultContext, endpoints, type Context } from "./context.ts";
 import { startDev } from "./dev.ts";
 import { init } from "./init.ts";
 import { loadProject, requireAppId, saveConfig } from "./project.ts";
+import { tui } from "./tui.ts";
+import { paint, plain, spinner } from "./ui.ts";
 
 const HELP = `21id: build, run and deploy 21ID mini-apps
 
@@ -37,11 +40,15 @@ Options
   --app <id>            Use this app instead of the one in 21id.json
   --dir <folder>        Project folder (default: current)
   --no-open             Do not open a browser
-  --help                Show this help`;
+  --help                Show this help
+  --version             Show the version
+
+Run \`21id\` with no arguments in a terminal for an interactive screen.`;
 
 const OPTIONS = {
   json: { type: "boolean" },
   help: { type: "boolean", short: "h" },
+  version: { type: "boolean" },
   app: { type: "string" },
   dir: { type: "string" },
   slug: { type: "string" },
@@ -61,6 +68,8 @@ type Flags = Partial<{ issuer: string; api: string; deploy: string; app: string;
 interface Result {
   data: unknown;
   text: string;
+  /** Something was changed: a person sees a check mark. */
+  done?: boolean;
 }
 
 class Usage extends CliError {
@@ -108,16 +117,19 @@ async function command(context: Context, name: string, args: string[], flags: Fl
       const chosen = { ...DEFAULT_ORIGINS };
       for (const key of ["issuer", "api", "deploy"] as const) if (flags[key]) chosen[key] = parseOrigin(flags[key]);
       await login(context, { open: !flags["no-open"], origins: chosen });
-      return { data: { loggedIn: true }, text: "Logged in." };
+      return { data: { loggedIn: true }, text: "Logged in.", done: true };
     }
-    case "logout":
-      await logout(context);
-      return { data: { loggedIn: false }, text: "Logged out." };
+    case "logout": {
+      const result = await logout(context);
+      return { data: { loggedIn: false, ...result }, text: result.revoked ? "Logged out." : "Logged out on this computer.", done: true };
+    }
     case "whoami": {
+      context.progress("Asking 21ID");
       const user = await call(context, `${issuer}/userinfo`);
       return { data: user, text: [user.preferred_username ?? user.nickname, user.sub].filter(Boolean).join(" ") };
     }
     case "apps": {
+      context.progress("Loading your apps");
       const apps = await listApps();
       return {
         data: apps,
@@ -133,10 +145,12 @@ async function command(context: Context, name: string, args: string[], flags: Fl
       return {
         data: { dir: target, files },
         text: `Created ${files.length} files in ${target}\nNext: cd ${args[0] ?? "."} && 21id dev`,
+        done: true,
       };
     }
     case "link": {
       const current = await project();
+      context.progress("Loading your apps");
       const hosted = (await listApps()).filter((a) => a.mini?.source === "hosted" && a.mini.slug);
       const wanted = args[0] ?? flags.app;
       const found = wanted ? hosted.filter((a) => a.id === wanted || a.mini!.slug === wanted) : hosted;
@@ -148,7 +162,7 @@ async function command(context: Context, name: string, args: string[], flags: Fl
         );
       const config = { ...current.config, appId: found[0]!.id, slug: found[0]!.mini!.slug! };
       await saveConfig(current.dir, config);
-      return { data: { appId: config.appId, slug: config.slug }, text: `Linked to ${found[0]!.name} (${config.slug})` };
+      return { data: { appId: config.appId, slug: config.slug }, text: `Linked to ${found[0]!.name} (${config.slug})`, done: true };
     }
     case "dev": {
       const port = Number(flags.port ?? 4321);
@@ -165,29 +179,38 @@ async function command(context: Context, name: string, args: string[], flags: Fl
     }
     case "build": {
       const current = await project();
+      context.progress("Building");
       const result = await build(context, current, { updateLock: flags["update-lock"] });
       const { dir: out, staticBytes, serverBytes } = result;
       return {
         data: { dir: out, files: result.files.map((f) => f.path), staticBytes, serverBytes },
         text: `Built ${out}: ${buildSummary(result)}`,
+        done: true,
       };
     }
     case "deploy": {
       const current = await project();
       const id = requireAppId(current, flags.app);
+      context.progress("Building");
       const result = await build(context, { ...current, config: { ...current.config, appId: id } }, { updateLock: flags["update-lock"] });
       const archive = tarGz([...result.files, ...(await sourceFiles(current))]);
       if (archive.length > LIMITS.archive) throw new CliError("too_large", "The archive is over 25 MB");
+      context.progress("Publishing");
       const version = await call(context, `${deploy}/v1/apps/${encodeURIComponent(id)}/deployments`, {
         method: "POST",
         headers: { "content-type": "application/gzip" },
         body: archive,
       });
-      return { data: version, text: `Deployed version ${version.version} (${buildSummary(result)})\n${version.url}` };
+      const lines = [`Deployed version ${version.version} (${buildSummary(result)})`];
+      if (version.url) lines.push(version.url);
+      if (version.widgets_error) lines.push(`Widgets were not registered: ${version.widgets_error}. Deploy again.`);
+      else if (version.widgets?.length) lines.push(`Widgets: ${version.widgets.join(", ")}. New or changed ones need a review: submit them in 21ID.`);
+      return { data: version, text: lines.join("\n"), done: true };
     }
     case "rollback": {
+      context.progress("Rolling back");
       const done = await call(context, await deployUrl("rollback"), json({ version: args[0] && asVersion(args[0]) }));
-      return { data: done, text: `Now serving version ${done.version}` };
+      return { data: done, text: `Now serving version ${done.version}`, done: true };
     }
     case "logs": {
       const url = await deployUrl("logs");
@@ -203,6 +226,7 @@ async function command(context: Context, name: string, args: string[], flags: Fl
       }
     }
     case "api-logs": {
+      context.progress("Loading API calls");
       const { items } = await call(context, await deployUrl("api-logs"));
       return {
         data: items,
@@ -232,6 +256,7 @@ const asVersion = (text: string) => (/^\d+$/.test(text) ? Number(text) : text);
 
 async function secrets(context: Context, [action = "list", name, value]: string[], url: (path: string) => Promise<string>): Promise<Result> {
   if (action === "list") {
+    context.progress("Loading secrets");
     const { items } = await call(context, await url("secrets"));
     return { data: items, text: table(items.map((i: any) => [i.name, i.updated_at]), "No secrets.") };
   }
@@ -240,15 +265,17 @@ async function secrets(context: Context, [action = "list", name, value]: string[
     throw new CliError("invalid_secret_name", `"${name}" cannot be used`, "Use capitals, digits and _, without reserved prefixes");
   const target = `${await url("secrets")}/${name}`;
   if (action === "rm") {
+    context.progress(`Removing ${name}`);
     await call(context, target, { method: "DELETE" });
-    return { data: { removed: name }, text: `Removed ${name}` };
+    return { data: { removed: name }, text: `Removed ${name}`, done: true };
   }
   // Reading from stdin keeps the value out of shell history.
   if (value === undefined && context.interactive) context.err(`Type the value of ${name}, then press Ctrl+D:`);
   const secret = value ?? (await context.readStdin()).replace(/\r?\n$/, "");
   if (!secret || Buffer.byteLength(secret) > 4096) throw new CliError("invalid_secret", "The value must be 1 byte to 4 KB");
+  context.progress(`Saving ${name}`);
   await call(context, target, { ...json({ value: secret }), method: "PUT" });
-  return { data: { set: name }, text: `Saved ${name}; the app restarts with it` };
+  return { data: { set: name }, text: `Saved ${name}; the app restarts with it`, done: true };
 }
 
 interface Domain {
@@ -267,6 +294,7 @@ const records = (d: Domain) =>
 
 async function domains(context: Context, [action = "list", domain]: string[], url: string): Promise<Result> {
   if (action === "list") {
+    context.progress("Loading domains");
     const { items } = await call<{ items: Domain[] }>(context, url);
     return { data: items, text: table(items.map((d) => [d.domain, d.status, d.error ?? ""]), "No custom domains.") };
   }
@@ -274,9 +302,11 @@ async function domains(context: Context, [action = "list", domain]: string[], ur
     throw new Usage("Use: 21id domains list | add <domain> | verify <domain> | rm <domain>");
   const one = `${url}/${encodeURIComponent(domain)}`;
   if (action === "rm") {
+    context.progress(`Removing ${domain}`);
     await call(context, one, { method: "DELETE" });
-    return { data: { removed: domain }, text: `Removed ${domain}` };
+    return { data: { removed: domain }, text: `Removed ${domain}`, done: true };
   }
+  context.progress(action === "add" ? `Adding ${domain}` : `Checking ${domain}`);
   const result = await call<Domain>(context, action === "add" ? url : `${one}/verify`, json(action === "add" ? { domain } : {}));
   const text =
     result.status === "verified"
@@ -284,7 +314,7 @@ async function domains(context: Context, [action = "list", domain]: string[], ur
       : result.error === "domain_taken"
         ? `${result.domain} is already verified for another app.`
         : `${result.domain}: ${result.error ?? result.status}\nSet these DNS records, then run \`21id domains verify ${result.domain}\`:\n${records(result)}`;
-  return { data: result, text };
+  return { data: result, text, done: result.status === "verified" };
 }
 
 /** Runs one command and returns the exit code: 0 done, 1 failed, 2 wrong usage. */
@@ -292,6 +322,14 @@ export async function run(argv: string[], overrides: Partial<Context> = {}): Pro
   const context: Context = { ...defaultContext(), ...overrides };
   context.json = argv.includes("--json");
   if (context.json) context.interactive = false;
+  const terminal = plain(context.env, context.json) ? undefined : context.terminal;
+  const status = terminal && spinner((text) => terminal.output.write(text));
+  if (status) {
+    const { out, err } = context;
+    context.progress = status.start;
+    context.out = (line) => (status.stop(), out(line));
+    context.err = (line) => (status.stop(), err(line));
+  }
   try {
     let parsed;
     try {
@@ -300,12 +338,18 @@ export async function run(argv: string[], overrides: Partial<Context> = {}): Pro
       throw new Usage((error as Error).message);
     }
     const [name, ...args] = parsed.positionals;
+    if (parsed.values.version) {
+      context.out(context.json ? JSON.stringify({ version: pkg.version }) : pkg.version);
+      return 0;
+    }
+    if (terminal && !argv.length) return await tui(context, terminal, (chosen) => run(chosen, overrides));
     if (!name || parsed.values.help) {
       context.out(HELP);
       return 0;
     }
     const result = await command(context, name, args, parsed.values);
-    if (result) context.out(context.json ? JSON.stringify(result.data ?? null) : result.text);
+    if (result)
+      context.out(context.json ? JSON.stringify(result.data ?? null) : status && result.done ? `${paint.green("✓")} ${result.text}` : result.text);
     return 0;
   } catch (error) {
     const known =
@@ -313,7 +357,12 @@ export async function run(argv: string[], overrides: Partial<Context> = {}): Pro
         ? error
         : new CliError("unexpected", error instanceof Error ? error.message : String(error));
     if (context.json) context.out(JSON.stringify({ error: { code: known.code, message: known.message, hint: known.hint } }));
-    else context.err(`Error: ${printable(known.message)}${known.hint ? `\n${known.hint}` : ""}`);
+    else {
+      const head = `Error: ${printable(known.message)}`;
+      context.err(`${status ? paint.red(`✗ ${head}`) : head}${known.hint ? `\n${known.hint}` : ""}`);
+    }
     return known.code === "usage" ? 2 : 1;
+  } finally {
+    status?.stop();
   }
 }

@@ -54,13 +54,13 @@ export function readArchive(archive: Uint8Array): Map<string, Uint8Array> {
     if (name === "" || name === ".") continue;
     safePath(name);
     if (type === "5") {
-      if (!/^(public|source)(\/|$)/.test(name)) throw bad(`Unexpected directory ${JSON.stringify(name)}`);
+      if (!/^(public|source|widgets)(\/|$)/.test(name)) throw bad(`Unexpected directory ${JSON.stringify(name)}`);
       continue;
     }
     const key = name.toLowerCase();
     if (seen.has(key)) throw bad(`Duplicate file ${JSON.stringify(name)}`);
     seen.add(key);
-    if (name.startsWith("public/")) {
+    if (name.startsWith("public/") || name.startsWith("widgets/")) {
       staticBytes += size;
       if (++staticFiles > ARCHIVE_LIMITS.staticFiles) throw tooLarge("More than 500 static files");
       if (staticBytes > ARCHIVE_LIMITS.staticBytes) throw tooLarge("Static files are larger than 20 MB");

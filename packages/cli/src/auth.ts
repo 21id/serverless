@@ -8,6 +8,8 @@ export const SCOPE = "openid profile offline_access apps:manage";
 interface Tokens extends Origins {
   access_token: string;
   refresh_token?: string;
+  /** What 21ID granted, space separated. */
+  scope?: string;
   expires_at: number;
 }
 
@@ -38,6 +40,9 @@ async function load(context: Context): Promise<Tokens | null> {
   return tokens?.issuer && tokens.api && tokens.deploy ? tokens : null;
 }
 
+/** Whether a token is stored. It may still have expired. */
+export const signedIn = async (context: Context) => (await load(context)) !== null;
+
 /** The origins chosen at login, or 21ID's own. */
 export async function origins(context: Context): Promise<Origins> {
   const { issuer, api, deploy } = (await load(context)) ?? DEFAULT_ORIGINS;
@@ -59,10 +64,13 @@ async function request(context: Context, issuer: string, path: string, form: Rec
     method: "POST",
     headers: { "content-type": "application/x-www-form-urlencoded", accept: "application/json" },
     body: new URLSearchParams(form).toString(),
+    signal: AbortSignal.timeout(10_000),
   });
   const body = (await response.json().catch(() => ({}))) as Record<string, any>;
   return { ok: response.ok, status: response.status, body };
 }
+
+const ACCEPT_MANAGE = 'Run `21id login` and accept "Manage your apps" on the sign-in screen';
 
 const tokensFrom = ({ issuer, api, deploy }: Origins, body: Record<string, any>, previous?: Tokens): Tokens => ({
   issuer,
@@ -70,6 +78,7 @@ const tokensFrom = ({ issuer, api, deploy }: Origins, body: Record<string, any>,
   deploy,
   access_token: body.access_token,
   refresh_token: body.refresh_token ?? previous?.refresh_token,
+  scope: body.scope ?? previous?.scope,
   expires_at: Math.floor(Date.now() / 1000) + Number(body.expires_in ?? 300),
 });
 
@@ -84,6 +93,8 @@ export async function login(context: Context, options: { open?: boolean; origins
   context.err(`Open ${address}\nand confirm the code ${user_code}. Only continue if you started this login yourself.`);
   if (options.open !== false && context.interactive && address.startsWith("https://")) context.openBrowser(address);
 
+  context.progress("Waiting for you to confirm");
+
   let interval = Number(start.body.interval ?? 5);
   for (let waited = 0; waited < Number(expires_in ?? 120); waited += interval) {
     await context.sleep(interval * 1000);
@@ -95,6 +106,8 @@ export async function login(context: Context, options: { open?: boolean; origins
     if (poll.ok) {
       const tokens = tokensFrom(target, poll.body);
       await save(context, tokens);
+      if (tokens.scope !== undefined && !tokens.scope.split(" ").includes("apps:manage"))
+        context.err(`This login cannot manage your apps, so deploy and the other app commands will be refused.\n${ACCEPT_MANAGE}.`);
       return tokens;
     }
     const error = poll.body.error;
@@ -106,13 +119,33 @@ export async function login(context: Context, options: { open?: boolean; origins
   throw new CliError("login_expired", "The code expired before it was confirmed", "Run `21id login` again");
 }
 
-export async function logout(context: Context): Promise<void> {
+/**
+ * Revokes what 21ID issued, then removes the file. The file goes even when 21ID cannot be told:
+ * the answer says so, and for a login without ongoing access, until when it may still work.
+ */
+export async function logout(context: Context): Promise<{ revoked: boolean; validUntil?: string }> {
   const tokens = await load(context);
-  if (tokens?.refresh_token)
-    await request(context, tokens.issuer, "/oauth2/revoke", { client_id: CLIENT_ID, token: tokens.refresh_token }).catch(() =>
-      context.err("Could not reach 21ID to revoke the token; it was removed from this computer only."),
+  let revoked = true;
+  for (const token of [tokens?.refresh_token, tokens?.access_token]) {
+    if (!token) continue;
+    revoked = await request(context, tokens!.issuer, "/oauth2/revoke", { client_id: CLIENT_ID, token }).then(
+      (response) => response.ok,
+      () => false,
     );
+    if (!revoked) break;
+  }
   await rm(tokenPath(context.env), { force: true });
+  if (revoked || !tokens) return { revoked: true };
+  const left = tokens.expires_at - Math.floor(Date.now() / 1000);
+  // Nothing that can still be used was left behind.
+  if (!tokens.refresh_token && left <= 0) return { revoked: true };
+  // 21ID's lifetime of a refresh token (auth-api/hydra/hydra.yml).
+  const lasts = tokens.refresh_token ? "up to 30 days" : `for up to ${Math.ceil(left / 60)} more minutes`;
+  context.err(
+    `21ID could not be told to revoke this login. The token was removed from this computer, but a copy of it would keep working ${lasts}.\n` +
+      'To end it now, use "End all sessions" in the security settings of 21ID.',
+  );
+  return tokens.refresh_token ? { revoked: false } : { revoked: false, validUntil: new Date(tokens.expires_at * 1000).toISOString() };
 }
 
 async function refresh(context: Context, tokens: Tokens): Promise<Tokens> {
@@ -143,7 +176,8 @@ export async function authorized(context: Context, url: string | URL, init: Requ
   const target = new URL(url).origin;
   if (![tokens.issuer, tokens.api, tokens.deploy].some((allowed) => new URL(allowed).origin === target))
     throw new CliError("origin_mismatch", `Your login is not for ${target}`, "Run `21id login` with the flags for it");
-  if (tokens.expires_at - 30 <= Date.now() / 1000) tokens = await refresh(context, tokens);
+  // A token that can be renewed is renewed a little early; without ongoing access it is used to the end.
+  if (tokens.expires_at - (tokens.refresh_token ? 30 : 0) <= Date.now() / 1000) tokens = await refresh(context, tokens);
   const send = () => {
     const headers = new Headers(init.headers);
     headers.set("authorization", `Bearer ${tokens!.access_token}`);
@@ -170,6 +204,9 @@ export async function call<T = any>(context: Context, url: string | URL, init: R
   const body = (await response.json().catch(() => null)) as any;
   if (!response.ok) {
     const error = body?.error ?? body;
+    // The login is good but lacks a permission: signing in again by ourselves would only repeat it.
+    if (response.status === 403 && error?.code === "insufficient_scope")
+      throw new CliError("insufficient_scope", "This login is not allowed to manage your apps", ACCEPT_MANAGE);
     throw new CliError(error?.code ?? `http_${response.status}`, error?.message ?? `Request failed (${response.status})`);
   }
   return body as T;

@@ -1,11 +1,12 @@
 // Everything on disk that belongs to one app: versions, secrets and logs.
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from "node:crypto";
-import { appendFileSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join, relative, sep } from "node:path";
 import { parseCron, type Cron } from "./cron.ts";
 import { RpcError } from "./errors.ts";
 import { appDir } from "./store.ts";
 import { readArchive, safePath, tarGz } from "./tar.ts";
+import { checkWidgetFiles, parseWidgets, widgetHash, type Widget } from "./widgets.ts";
 
 const KEEP_VERSIONS = 5;
 const SECRET_NAME = /^(?!TWENTYONE_|BUN_|NODE_|LD_)(?!(?:[A-Z0-9_]*_PROXY|PATH|HOME)$)[A-Z][A-Z0-9_]{0,63}$/;
@@ -74,13 +75,81 @@ function parseSchedules(manifest: { schedules?: unknown }): Schedule[] {
   });
 }
 
+/** The answer to anything that would write data of an erased app. */
+export const erasedError = () => new RpcError(410, "app_erased", "This application was erased");
+
+/**
+ * Tombstones of erased apps, one file each below `_erased`: `<id>.pending` while data may be
+ * left, `<id>` once it is gone. A file holds the id and the time, nothing else. They are never
+ * removed, so an id cannot be used again.
+ */
+const TOMBSTONES = "_erased";
+const PENDING = ".pending";
+
 export class Releases {
   #schedules = new Map<string, Schedule[]>();
   #seq = new Map<string, number>();
+  #erased = new Set<string>();
+  #pending = new Set<string>();
   constructor(
     private dataDir: string,
     private secretKey: Buffer,
-  ) {}
+  ) {
+    let names: string[] = [];
+    try {
+      names = readdirSync(join(dataDir, TOMBSTONES));
+    } catch (error) {
+      if ((error as { code?: string }).code !== "ENOENT") throw error;
+    }
+    for (const name of names) {
+      if (name.endsWith(".tmp")) continue;
+      const id = name.endsWith(PENDING) ? name.slice(0, -PENDING.length) : name;
+      this.#erased.add(id);
+      if (id !== name) this.#pending.add(id);
+    }
+  }
+
+  erased(appId: string): boolean {
+    return this.#erased.has(appId);
+  }
+
+  /** Apps whose erase did not finish. */
+  unfinished(): string[] {
+    return [...this.#pending];
+  }
+
+  /** From now on nothing is written for the app. False when its data is already gone. */
+  bury(appId: string): boolean {
+    // Refuses anything that is not an application id, before a path is made of it.
+    appDir(this.dataDir, appId);
+    if (this.#erased.has(appId)) return this.#pending.has(appId);
+    writeJson(join(this.dataDir, TOMBSTONES, appId + PENDING), { id: appId, at: new Date().toISOString() });
+    this.#erased.add(appId);
+    this.#pending.add(appId);
+    return true;
+  }
+
+  /** Everything this class keeps for an app. A link is removed itself, never followed. */
+  remove(appId: string) {
+    this.#schedules.delete(appId);
+    this.#seq.delete(appId);
+    const dir = appDir(this.dataDir, appId);
+    let link = false;
+    try {
+      link = lstatSync(dir).isSymbolicLink();
+    } catch (error) {
+      if ((error as { code?: string }).code !== "ENOENT") throw error;
+    }
+    if (link) unlinkSync(dir);
+    else rmSync(dir, { recursive: true, force: true });
+  }
+
+  /** Marks the erase of a buried app as complete. */
+  erasedFully(appId: string) {
+    const path = join(this.dataDir, TOMBSTONES, appId);
+    renameSync(path + PENDING, path);
+    this.#pending.delete(appId);
+  }
 
   #path(appId: string, ...parts: string[]) {
     return join(appDir(this.dataDir, appId), ...parts);
@@ -90,11 +159,15 @@ export class Releases {
     return readJson<State>(this.#path(appId, "state.json"), { active: null, last: 0, versions: [] });
   }
 
-  deploy(appId: string, archive: Uint8Array, by: string): Version {
+  /**
+   * `pinned` names versions that must stay; undefined means it is not known, so all stay.
+   * An `external` app has its server elsewhere and brings widgets only.
+   */
+  deploy(appId: string, archive: Uint8Array, by: string, options: { pinned?: number[]; external?: boolean } = {}): { version: Version; widgets: (Widget & { hash: string })[] } {
     const files = readArchive(archive);
     const raw = files.get("manifest.json");
     if (!raw) throw new RpcError(422, "invalid_manifest", "manifest.json is missing");
-    let manifest: { appId?: unknown; schedules?: unknown };
+    let manifest: { appId?: unknown; schedules?: unknown; widgets?: unknown };
     try {
       manifest = JSON.parse(Buffer.from(raw).toString("utf8"));
     } catch {
@@ -104,6 +177,16 @@ export class Releases {
     const schedules = parseSchedules(manifest);
     if (schedules.length && !files.has("server.js")) throw new RpcError(422, "invalid_manifest", "Schedules need a server");
 
+    const widgets = parseWidgets(manifest);
+    if (options.external && files.has("server.js")) throw new RpcError(422, "invalid_manifest", "This app runs elsewhere: deploy widgets without a server");
+    for (const widget of widgets) {
+      if (!files.has(`widgets/${widget.key}/${widget.entry}`)) throw new RpcError(422, "invalid_manifest", `Widget "${widget.key}": the file ${widget.entry} is missing`);
+      if (widget.data && !options.external && !files.has("server.js")) throw new RpcError(422, "invalid_manifest", `Widget "${widget.key}": data needs a server`);
+    }
+
+    checkWidgetFiles(widgets, files);
+
+    if (this.erased(appId)) throw erasedError();
     const state = this.state(appId);
     const version = state.last + 1;
     const root = this.#path(appId, "versions", String(version));
@@ -124,16 +207,19 @@ export class Releases {
     };
     state.last = state.active = version;
     state.versions.push(entry);
-    while (state.versions.length > KEEP_VERSIONS) {
-      const old = state.versions.shift()!;
+    const { pinned } = options;
+    const free = pinned ? state.versions.filter((v) => !pinned.includes(v.version)) : [];
+    for (const old of free.slice(0, -KEEP_VERSIONS)) {
+      state.versions.splice(state.versions.indexOf(old), 1);
       rmSync(this.#path(appId, "versions", String(old.version)), { recursive: true, force: true });
     }
     writeJson(this.#path(appId, "state.json"), state);
     this.#schedules.set(appId, schedules);
-    return entry;
+    return { version: entry, widgets: widgets.map((widget) => ({ ...widget, hash: widgetHash(widget, files) })) };
   }
 
   rollback(appId: string, version?: number): number {
+    if (this.erased(appId)) throw erasedError();
     const state = this.state(appId);
     const target =
       version === undefined
@@ -150,6 +236,11 @@ export class Releases {
   activeDir(appId: string): string | null {
     const { active } = this.state(appId);
     return active === null ? null : this.#path(appId, "versions", String(active));
+  }
+
+  /** Directory of a kept version, or null. */
+  versionDir(appId: string, version: number): string | null {
+    return this.state(appId).versions.some((v) => v.version === version) ? this.#path(appId, "versions", String(version)) : null;
   }
 
   // The files of a kept version that its owner may read: source/** and public/**.
@@ -199,6 +290,19 @@ export class Releases {
     return list;
   }
 
+  /** Bytes of the kept versions. */
+  diskBytes(appId: string): number {
+    let total = 0;
+    try {
+      for (const entry of readdirSync(this.#path(appId, "versions"), { recursive: true, withFileTypes: true })) {
+        if (entry.isFile()) total += statSync(join(entry.parentPath, entry.name)).size;
+      }
+    } catch (error) {
+      if ((error as { code?: string }).code !== "ENOENT") throw error;
+    }
+    return total;
+  }
+
   // Secrets: AES-256-GCM, bound to the app and the name.
 
   #stored(appId: string) {
@@ -206,6 +310,7 @@ export class Releases {
   }
 
   setSecret(appId: string, name: string, value: unknown) {
+    if (this.erased(appId)) throw erasedError();
     if (!SECRET_NAME.test(name)) throw new RpcError(422, "invalid_name", "Use A-Z, 0-9 and _; reserved names are refused");
     if (typeof value !== "string" || Buffer.byteLength(value) > 4096 || value.includes("\0")) {
       throw new RpcError(422, "invalid_value", "A secret is text up to 4 KB");
@@ -220,6 +325,7 @@ export class Releases {
   }
 
   deleteSecret(appId: string, name: string) {
+    if (this.erased(appId)) throw erasedError();
     const all = this.#stored(appId);
     if (!Object.hasOwn(all, name)) throw new RpcError(404, "not_found", "No such secret");
     delete all[name];
@@ -263,6 +369,8 @@ export class Releases {
   }
 
   log(appId: string, level: string, message: string) {
+    // A late line, from a proxy connection or a schedule, must not recreate the folder.
+    if (this.erased(appId)) return;
     let seq = this.#seq.get(appId) ?? this.#entries(appId).at(-1)?.seq ?? 0;
     this.#seq.set(appId, ++seq);
     // Control characters could rewrite a developer's terminal.
