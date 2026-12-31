@@ -14,8 +14,12 @@ theme(): "light" | "dark"
 close(): void
 openLink(url: string): void   // https only
 onBack(handler: () => void): { setCanGoBack(canGoBack: boolean): void; destroy(): void }   // Telegram's Back button
-signIn(options: { clientId: string; redirectUri?: string; scope?: string; issuer?: string; fetch? }): Promise<{ accessToken: string; idToken?: string } | null>
+signIn(options: { clientId: string; redirectUri?: string; scope?: string; prompt?: "consent"; issuer?: string; fetch? }): Promise<{ accessToken: string; idToken?: string; scope: string } | null>
 ```
+
+On a direct visit `connect()` keeps the app session of the tab in `sessionStorage` until it expires (12 hours at most), so a reload needs no sign-in. It ends when the student signs out of 21ID or removes the app.
+
+21ID remembers for up to 30 days what the student allowed, including permissions they left off. A button that turns one on must pass `prompt: "consent"` to `signIn`.
 
 `signIn` does not validate the ID token. Verify it on a server before trusting it.
 

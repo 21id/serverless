@@ -4,6 +4,13 @@ const PORTAL = "https://app.21id.uz";
 const ISSUER = "https://auth.21id.uz";
 const SESSION_PATH = "/api/21id/session";
 const PKCE_KEY = "21id:pkce";
+const SESSION_KEY = "21id:session";
+const RENEWED_KEY = "21id:renewed";
+const DEFAULT_SCOPE = "openid profile";
+/** A session about to end is not worth starting a page with. */
+const EXPIRY_MARGIN = 30_000;
+/** A new session refused this soon after a renewal: the refusal is the app's own, and another sign-in would only loop. */
+const RENEW_ONCE = 60_000;
 
 export type Theme = "light" | "dark";
 export interface Launch {
@@ -127,6 +134,11 @@ export interface SignInOptions {
   /** Default: the root of this site, the address 21ID registers for a hosted app. */
   redirectUri?: string;
   scope?: string;
+  /**
+   * 21ID remembers what the student allowed and does not ask twice. Pass "consent" when they
+   * press a button to turn on a permission they had left off.
+   */
+  prompt?: "consent";
   issuer?: string;
   fetch?: FetchLike;
 }
@@ -138,7 +150,7 @@ const here = () => location.pathname + location.search + (location.hash ?? "");
  * the call made after the redirect back resolves to the tokens, with the page the student was on
  * restored in the address bar.
  */
-export async function signIn(options: SignInOptions): Promise<{ accessToken: string; idToken?: string } | null> {
+export async function signIn(options: SignInOptions): Promise<{ accessToken: string; idToken?: string; /** The permissions asked for. */ scope: string } | null> {
   const issuer = options.issuer ?? ISSUER;
   const redirectUri = options.redirectUri ?? location.origin + "/";
   const query = new URLSearchParams(location.search);
@@ -148,17 +160,19 @@ export async function signIn(options: SignInOptions): Promise<{ accessToken: str
   if (!code && !failed) {
     const verifier = random();
     const state = random();
-    sessionStorage.setItem(PKCE_KEY, JSON.stringify({ verifier, state, redirectUri, page: options.redirectUri ? null : here() }));
+    const scope = options.scope ?? DEFAULT_SCOPE;
+    sessionStorage.setItem(PKCE_KEY, JSON.stringify({ verifier, state, scope, redirectUri, page: options.redirectUri ? null : here() }));
     const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(verifier));
     const url = new URL("/oauth2/auth", issuer);
     url.search = new URLSearchParams({
       response_type: "code",
       client_id: options.clientId,
       redirect_uri: redirectUri,
-      scope: options.scope ?? "openid profile",
+      scope,
       state,
       code_challenge: base64url(new Uint8Array(digest)),
       code_challenge_method: "S256",
+      ...(options.prompt && { prompt: options.prompt }),
     }).toString();
     location.assign(url.href);
     return null;
@@ -187,7 +201,39 @@ export async function signIn(options: SignInOptions): Promise<{ accessToken: str
   });
   if (!response.ok) throw new Error(`Sign-in failed: token endpoint answered ${response.status}`);
   const tokens = (await response.json()) as { access_token: string; id_token?: string };
-  return { accessToken: tokens.access_token, idToken: tokens.id_token };
+  return { accessToken: tokens.access_token, idToken: tokens.id_token, scope: saved.scope };
+}
+
+interface Exchange<U> {
+  session: string;
+  user: U;
+  /** ISO time from 21ID, seconds from `21id dev`. */
+  expires_at?: string | number;
+}
+interface Kept<U> extends Exchange<U> {
+  scope: string;
+}
+
+const scopesOf = (scope: string) => new Set(scope.split(" ").filter(Boolean));
+const endsAt = (value: string | number | undefined) => (typeof value === "number" ? value * 1000 : Date.parse(value ?? ""));
+
+/**
+ * The app session of this tab, so that a reload needs no sign-in. Not `localStorage`: it is gone
+ * with the tab and other tabs cannot read it. A script injected into the app could read it, as it
+ * could call the API through the page; the session opens this app only, for 12 hours at most, and
+ * the server refuses it as soon as the student signs out of 21ID or removes the app.
+ */
+function restore<U>(scope: string): Kept<U> | null {
+  const text = sessionStorage.getItem(SESSION_KEY);
+  if (!text) return null;
+  try {
+    const kept = JSON.parse(text) as Kept<U>;
+    const had = scopesOf(kept.scope);
+    // Asking for more than last time needs the student's answer.
+    if (endsAt(kept.expires_at) > Date.now() + EXPIRY_MARGIN && [...scopesOf(scope)].every((s) => had.has(s))) return kept;
+  } catch {}
+  sessionStorage.removeItem(SESSION_KEY);
+  return null;
 }
 
 export interface Connection<U = { sub: string; nickname: string; campus?: string; wave?: string }> {
@@ -216,31 +262,43 @@ export async function connect<U = Connection["user"]>(
       body: JSON.stringify(body),
     });
     if (!response.ok) throw new Error(`Sign-in failed (${response.status})`);
-    return (await response.json()) as { session: string; user: U };
+    return (await response.json()) as Exchange<U>;
   };
 
-  let renew: () => Promise<{ session: string; user: U } | null>;
-  let body: object;
+  let renew: () => Promise<Exchange<U> | null>;
+  let opened: Exchange<U>;
   const launched = await launch();
   if (launched) {
-    body = { launch_data: launched.data };
+    opened = await exchange({ launch_data: launched.data });
     // Launch data is single-use: ask the portal for new data before signing in again.
     renew = async () => {
       const next = await handshake("21id:refresh-launch", 3000);
       return next && exchange({ launch_data: next.data });
     };
   } else {
-    const { appId } = (await (await fetch(SESSION_PATH)).json()) as { appId: string };
-    const tokens = await signIn({ clientId: appId, scope: options.scope });
-    if (!tokens) return null;
-    body = { access_token: tokens.accessToken };
+    const { scope = DEFAULT_SCOPE } = options;
+    const start = async () => {
+      const { appId } = (await (await fetch(SESSION_PATH)).json()) as { appId: string };
+      return signIn({ clientId: appId, scope });
+    };
+    const kept = sessionStorage.getItem(PKCE_KEY) && /[?&](code|error)=/.test(location.search) ? null : restore<U>(scope);
+    if (kept) opened = kept;
+    else {
+      const tokens = await start();
+      if (!tokens) return null;
+      opened = await exchange({ access_token: tokens.accessToken });
+      sessionStorage.setItem(SESSION_KEY, JSON.stringify({ ...opened, scope: tokens.scope }));
+    }
     renew = async () => {
-      await signIn({ clientId: appId, scope: options.scope });
+      sessionStorage.removeItem(SESSION_KEY);
+      if (!kept && Date.now() - Number(sessionStorage.getItem(RENEWED_KEY)) < RENEW_ONCE) return null;
+      sessionStorage.setItem(RENEWED_KEY, String(Date.now()));
+      await start();
       return null;
     };
   }
 
-  let { session, user } = await exchange(body);
+  let { session, user } = opened;
   const send = (path: string, init?: RequestInit) => {
     const url = new URL(path, location.href);
     if (url.origin !== location.origin) throw new Error("connect().fetch is for your own API only");
