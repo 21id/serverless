@@ -2,10 +2,10 @@ import { describe, expect, spyOn, test } from "bun:test";
 import { defaultContext } from "../src/context.ts";
 import { fakeCall, student } from "../src/fakes.ts";
 
-const SCOPES = ["school:read", "school:students:read", "contacts:read", "communities:read", "card:read", "directory:read", "messages:send"];
-const OWN = ["profile", "projects", "points", "xpHistory", "skills", "coalition", "badges"];
+const SCOPES = ["school:read", "school:students:read", "contacts:read", "communities:read", "card:read", "directory:read", "messages:send", "messages:moderated", "school:logtime:read", "school:feedback:read"];
+const OWN = ["profile", "projects", "points", "xpHistory", "skills", "coalition", "badges", "logtime", "feedback"];
 const OTHERS = ["campuses", "campusStudents", "student", "studentProjects", "studentPoints", "studentXpHistory", "studentCoalition", "projects.graph", "project"];
-const ID21 = ["me", "contacts", "communities", "card", "directory.search", "messages.send"];
+const ID21 = ["me", "contacts", "communities", "card", "directory.search", "messages.send", "moderated.submit", "moderated.mine", "moderated.received", "moderated.guess", "moderated.wall"];
 const code = (call: () => unknown) => {
   try {
     call();
@@ -31,6 +31,17 @@ describe("the fake platform of 21id dev", () => {
     expect(code(() => fakeCall("other", "me", true, SCOPES, {}))).toBe("unknown_method");
     // A public School 21 method needs no signed-in student.
     expect(fakeCall("school21", "campuses", false, SCOPES, {})).toBeObject();
+  });
+  test("asks for each new permission by name", () => {
+    for (const [api, method] of [["school21", "logtime"], ["school21", "feedback"], ["21id", "moderated.received"]])
+      expect(code(() => fakeCall(api!, method!, true, ["school:read", "messages:send"], {}))).toBe("insufficient_scope");
+  });
+  test("answers in the shapes of the platform", () => {
+    expect(fakeCall("school21", "xpHistory", true, SCOPES, {})).toHaveProperty("expHistory");
+    expect(fakeCall("school21", "projects.graph", false, SCOPES, {})).toHaveProperty("nodes");
+    const range = { from: "2026-01-01", to: "2026-01-07" };
+    expect(fakeCall("school21", "logtime", true, SCOPES, range)).toEqual({ week: "2025-12-29", hours: 6.5, next: "2026-01-05" });
+    expect(fakeCall("school21", "logtime", true, SCOPES, { ...range, from: "2026-01-05" })).toMatchObject({ next: null });
   });
   test("pages lists and declares the app's scopes on the student", () => {
     expect(fakeCall("school21", "projects", true, SCOPES, { offset: 1 })).toEqual({ projects: [] });

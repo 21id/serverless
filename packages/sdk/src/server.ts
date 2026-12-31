@@ -227,8 +227,21 @@ export interface Session {
   user: User;
 }
 
-export type Api21Method = "me" | "contacts" | "communities" | "card" | "directory.search" | "messages.send";
-export type School21OwnMethod = "profile" | "projects" | "points" | "xpHistory" | "skills" | "coalition" | "badges";
+export type Api21Method =
+  | "me"
+  | "contacts"
+  | "communities"
+  | "card"
+  | "directory.search"
+  | "messages.send"
+  /** `moderated.*` need the admin-granted `messages:moderated` scope. */
+  | "moderated.submit"
+  | "moderated.mine"
+  | "moderated.received"
+  | "moderated.guess"
+  | "moderated.wall";
+/** `logtime` needs `school:logtime:read`, `feedback` needs `school:feedback:read`, the rest `school:read`. */
+export type School21OwnMethod = "profile" | "projects" | "points" | "xpHistory" | "skills" | "coalition" | "badges" | "logtime" | "feedback";
 /** Need the admin-granted `school:students:read` scope. */
 export type School21AllMethod =
   | "campuses"
@@ -243,6 +256,104 @@ export type School21AllMethod =
 
 const call = <T>(api: "21id" | "school21", method: string, params: object, session: Session | null) =>
   rpc<T>("call", { api, method, params, session: session?.token ?? null });
+
+/** A student is named by nickname, a tribe and a wave by the names `directory.search` returns. */
+/** `tree` is delivered to nobody: the approved message shows on `moderated.wall`. */
+export type ModeratedAudience = { type: "user" | "tribe" | "wave"; value: string } | { type: "tree" };
+export type ModeratedStatus = "pending" | "approved" | "rejected" | "sending" | "sent" | "failed";
+export interface ModeratedAuthor {
+  nickname: string;
+  photo_url: string | null;
+}
+/** `moderated.submit`: at most 5 a day per author. Errors: `audience_empty`, `idempotency_conflict`, `limit_per_sender`. */
+export interface ModeratedSubmit {
+  idempotency_key: string;
+  audience: ModeratedAudience;
+  /** 1 to 600 characters; 1 to 200 for the tree. */
+  text: string;
+  /** False keeps the author secret until a recipient guesses them. */
+  signed: boolean;
+}
+export interface ModeratedSubmitted {
+  id: string;
+  status: "pending";
+}
+export interface ModeratedMineItem {
+  id: string;
+  audience: ModeratedAudience;
+  text: string;
+  signed: boolean;
+  status: ModeratedStatus;
+  reason?: string;
+  created_at: string;
+  decided_at?: string;
+  recipients?: number;
+  delivered?: number;
+}
+export interface ModeratedReceivedItem {
+  id: string;
+  audience_type: Exclude<ModeratedAudience["type"], "tree">;
+  text: string;
+  received_at: string;
+  signed: boolean;
+  /** Only when signed, or already guessed by this student. */
+  author?: ModeratedAuthor;
+  guesses_left: number;
+  /** The author's campus after one wrong guess, their wave after two. */
+  hint?: string;
+}
+/** `moderated.wall`: approved tree messages of this app. An unsigned one stays anonymous for good. */
+export interface ModeratedWallItem {
+  id: string;
+  text: string;
+  signed: boolean;
+  author?: ModeratedAuthor;
+  approved_at: string;
+}
+/** `moderated.mine`, `moderated.received` and `moderated.wall`: pass `next` back as `after`. */
+export interface ModeratedPage<T> {
+  items: T[];
+  next: string | null;
+}
+/** `moderated.guess` {id, nickname}: recipients only, three guesses. */
+export interface ModeratedGuess {
+  correct: boolean;
+  guesses_left: number;
+  hint?: string;
+  author?: ModeratedAuthor;
+}
+
+/** `xpHistory` and `studentXpHistory`. */
+export interface XpHistory {
+  expHistory: { expValue: number; accrualDateTime: string }[];
+}
+/** `projects.graph`. */
+export interface ProjectGraph {
+  nodes: {
+    id: string;
+    label: string;
+    items: { id: string; code: string; handles: string[]; entityType: "PROJECT" | "COURSE"; entityId: number }[];
+  }[];
+  edges: { id: string; source: string; sourceHandle: string; target: string; targetHandle: string }[];
+}
+/**
+ * `logtime` {from, to}: dates as YYYY-MM-DD, at most 53 weeks. One call reads one week, the one
+ * holding `from`; call again with `from: next` until it is null. Cache the answers.
+ */
+export interface Logtime {
+  /** Monday of the week. */
+  week: string;
+  /** School 21's average logtime for that week, in hours; null without data. */
+  hours: number | null;
+  next: string | null;
+}
+/** `feedback`: averages of what peers gave, without any reviewer. */
+export interface Feedback {
+  averageVerifierPunctuality: number | null;
+  averageVerifierInterest: number | null;
+  averageVerifierThoroughness: number | null;
+  averageVerifierFriendliness: number | null;
+}
 
 /** 21ID data of the signed-in student. */
 export const api21 = <T = any>(method: Api21Method, session: Session, params: object = {}) =>

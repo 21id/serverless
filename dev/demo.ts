@@ -164,7 +164,8 @@ async function publish(state: State, owner: Portal, admin: Portal, source: strin
   const { revision } = await admin("GET", `/api/admin/apps/${app.id}?scope=global`);
   await admin("POST", `/api/admin/apps/${app.id}/approve`, { revision });
 
-  const scopes: string[] = (config.scopes ?? []).filter((s: string) => s !== "school:students:read" && s !== "openid");
+  const granted = ["school:students:read", "messages:moderated"];
+  const scopes: string[] = (config.scopes ?? []).filter((s: string) => !granted.includes(s) && s !== "openid");
   await owner("PUT", `/api/apps/${app.id}/mini`, {
     source: "hosted",
     slug,
@@ -189,8 +190,8 @@ async function publish(state: State, owner: Portal, admin: Portal, source: strin
   const listed = await admin("GET", "/api/admin/mini-apps?status=pending");
   const item = listed.items.find((i: { id: string }) => i.id === app.id);
   await admin("POST", `/api/admin/mini-apps/${app.id}/decision`, { decision: "approve", revision: item.mini.revision });
-  if ((config.scopes ?? []).includes("school:students:read"))
-    await admin("PUT", `/api/admin/mini-apps/${app.id}/special-scopes`, { scopes: ["school:students:read"], reason: "Local demo" });
+  const special = granted.filter((s) => (config.scopes ?? []).includes(s));
+  if (special.length) await admin("PUT", `/api/admin/mini-apps/${app.id}/special-scopes`, { scopes: special, reason: "Local demo" });
   for (const widget of (await owner("GET", `/api/apps/${app.id}/widgets`)).items) {
     await owner("POST", `/api/apps/${app.id}/widgets/${widget.key}/submit`, { revision: widget.revision });
     await admin("POST", `/api/admin/widgets/${widget.id}/decision`, { decision: "approve", revision: widget.revision });
