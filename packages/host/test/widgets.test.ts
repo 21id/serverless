@@ -5,7 +5,7 @@ import { connect } from "node:net";
 import { join } from "node:path";
 import { startHost, type HostedApp, type Runner } from "../src/index.ts";
 import { previewToken } from "../src/preview.ts";
-import { parseWidgets, widgetPage, serveWidget } from "../src/widgets.ts";
+import { parseWidgets, widgetPage, serveWidget, FIREFOX_MINIMUM } from "../src/widgets.ts";
 import { APP_A, APP_B, targz, tempDir } from "./helpers.ts";
 
 const dir = tempDir();
@@ -359,4 +359,33 @@ test.each(["<a href='https://x.test'>x</a>", "<map><area href='/x'></map>", "<fo
 test("the wrapper can try the Connection-Allowlist header: its probe answers any page", async () => {
   const response = serveWidget(new Request("http://app.test/_21id/widget-probe"), "/_21id/widget-probe", "app.test", { ancestors: [], version: () => null });
   expect([response.status, response.headers.get("access-control-allow-origin"), response.headers.get("cache-control")]).toEqual([200, "*", "no-store"]);
+});
+
+/** Runs the wrapper's script in a stand-in browser without Connection-Allowlist. */
+async function wrapperIn(vendor: string, userAgent: string, gecko: boolean) {
+  const answer = serveWidget(new Request("http://app.test/_21id/widget.js"), "/_21id/widget.js", "app.test", { ancestors: [], version: () => null });
+  const loaded = Promise.withResolvers<string>();
+  const frame = { setAttribute() {}, addEventListener() {} };
+  const document = { currentScript: { dataset: {}, src: "http://app.test/_21id/widget.js" }, createElement: () => frame, body: { append: () => loaded.resolve("widget") } };
+  new Function("document", "window", "navigator", "parent", "fetch", "addEventListener", await answer.text())(
+    document,
+    gecko ? { mozInnerScreenX: 0 } : {},
+    { vendor, userAgent },
+    { postMessage: (message: { type: string }) => loaded.resolve(message.type) },
+    async () => new Response("ok"),
+    () => {},
+  );
+  return loaded.promise;
+}
+const firefox = (version: number) => `Mozilla/5.0 (rv:${version}.0) Gecko/20100101 Firefox/${version}.0`;
+
+test.each([
+  ["Safari", "Apple Computer, Inc.", "", false, "widget"],
+  ["the tested Firefox", "", firefox(FIREFOX_MINIMUM), true, "widget"],
+  ["a newer Firefox", "", firefox(FIREFOX_MINIMUM + 10), true, "widget"],
+  ["an older Firefox", "", firefox(FIREFOX_MINIMUM - 1), true, "21id:widget-unsupported"],
+  ["a Gecko browser with no version", "", "Mozilla/5.0 Gecko/20100101", true, "21id:widget-unsupported"],
+  ["a Chromium without the header", "Google Inc.", "Chrome/120.0 Firefox/999", false, "21id:widget-unsupported"],
+])("without the header, %s: %s", async (_, vendor, userAgent, gecko, result) => {
+  expect(await wrapperIn(vendor, userAgent, gecko)).toBe(result);
 });

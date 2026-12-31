@@ -105,7 +105,7 @@ function show(widget, size) {
   };
   addEventListener("message", (event) => {
     if (event.source !== frame.contentWindow || event.origin !== "null") return;
-    if (event.data?.type === "21id:widget-unsupported") status.textContent = "This browser cannot run widgets. Use a current Chrome or Edge, or Safari.";
+    if (event.data?.type === "21id:widget-unsupported") status.textContent = "This browser cannot run widgets. Use a current Chrome, Edge, Firefox or Safari.";
     if (event.data?.type === "21id:widget-gone") { port?.close(); clearInterval(timer); status.textContent = "The widget left its page"; }
     if (event.data?.type !== "21id:widget-ready" || port) return;
     const channel = new MessageChannel(); port = channel.port1;

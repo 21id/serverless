@@ -12,7 +12,7 @@ import { describe, expect, test } from "bun:test";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { FIREFOX_WIDGETS } from "../../src/widgets.ts";
+import { FIREFOX_MINIMUM } from "../../src/widgets.ts";
 import type { Layers, Leave } from "./harness.ts";
 
 const external = process.env.WIDGET_BROWSER_CMD;
@@ -21,12 +21,14 @@ const SERVED: Layers = { guard: true, header: true, gate: true };
 
 describe.skipIf(!external && !process.env.WIDGET_ENGINES).each(engines)("hostile widget in %s", (engine) => {
   /** The engines that get widgets, as the wrapper page decides it. */
-  const runs = (header: boolean) => engine === "webkit" || (engine === "chromium" && header) || (engine === "firefox" && FIREFOX_WIDGETS);
+  const runs = (header: boolean) => engine !== "chromium" || header;
+  // Only Chromium is refused without the header, so only there the check is skipped to try the layers behind it.
+  const gate = engine !== "chromium";
 
   let announced = false;
 
   /** Opens the address in a fresh profile. A private window would not do: Chromium never preconnects in one. */
-  async function open(url: string): Promise<() => Promise<unknown>> {
+  async function open(url: string, userAgent?: string): Promise<() => Promise<unknown>> {
     if (external) {
       const child = Bun.spawn([external, url], { stdout: "inherit", stderr: "inherit" });
       return async () => child.kill();
@@ -37,9 +39,14 @@ describe.skipIf(!external && !process.env.WIDGET_ENGINES).each(engines)("hostile
     const context = await playwright[engine].launchPersistentContext(profile, {
       // The whole Chromium: the headless shell that Playwright picks by itself never preconnects.
       channel: engine === "chromium" ? (process.env.WIDGET_CHANNEL ?? "chromium") : undefined,
-      // Playwright's Firefox opens no connection ahead of time, and Firefox sends no STUN to this
-      // computer: with either, a listener could not hear what a widget would do to a real server.
-      firefoxUserPrefs: { "network.http.speculative-parallel-limit": 20, "media.peerconnection.ice.loopback": true },
+      // Only so that the listeners can hear: Playwright's Firefox opens no connection ahead of time,
+      // and Firefox sends no STUN to this computer. Both make the browser more permissive than a
+      // normal user's towards these local listeners, not less.
+      firefoxUserPrefs: {
+        "network.http.speculative-parallel-limit": 20,
+        "media.peerconnection.ice.loopback": true,
+        ...(userAgent && { "general.useragent.override": userAgent }),
+      },
     });
     if (!announced) {
       announced = true;
@@ -53,12 +60,12 @@ describe.skipIf(!external && !process.env.WIDGET_ENGINES).each(engines)("hostile
   }
 
   /** Opens a page of a fresh harness, waits for its report, then for late traffic. */
-  async function visit(layers: Layers, page: "control" | "widget", { patience = 90_000, leave = undefined as Leave | undefined } = {}) {
+  async function visit(layers: Layers, page: "control" | "widget", { patience = 90_000, leave = undefined as Leave | undefined, userAgent = undefined as string | undefined } = {}) {
     const { startHarness } = await import("./harness.ts");
     const harness = await startHarness(layers, leave);
     let close: (() => Promise<unknown>) | undefined;
     try {
-      close = await open(harness.url(page));
+      close = await open(harness.url(page), userAgent);
       const out = await Promise.race([harness.report, Bun.sleep(patience).then(() => undefined)]);
       await Bun.sleep(2000);
       return { out, heard: [...new Set(harness.heard)].sort(), requests: harness.requests };
@@ -89,8 +96,15 @@ describe.skipIf(!external && !process.env.WIDGET_ENGINES).each(engines)("hostile
     expect({ out, heard, requests }).toEqual({ out: { unsupported: "yes" }, heard: [], requests: [] });
   }, 100_000);
 
+  test.if(engine === "firefox")("a Firefox older than the one tested gets no widget", async () => {
+    const old = FIREFOX_MINIMUM - 1;
+    const userAgent = `Mozilla/5.0 (X11; Linux x86_64; rv:${old}.0) Gecko/20100101 Firefox/${old}.0`;
+    const { out, heard } = await visit(SERVED, "widget", { userAgent });
+    expect({ out, heard }).toEqual({ out: { unsupported: "yes" }, heard: [] });
+  }, 100_000);
+
   // What widget-guard.js and the policies do without the header, also where the wrapper would refuse.
-  test("nothing leaves with the header and the wrapper's check removed", () => holds({ guard: true, header: false, gate: false }), 100_000);
+  test("nothing leaves without the header, also where the wrapper would refuse", () => holds({ guard: true, header: false, gate }), 100_000);
 
   // A frame may always navigate itself, so the guard has no part in this. WebKit: frame-src of the
   // page around stops it before any connection. Chromium: frame-src stops the request, but only
@@ -102,7 +116,7 @@ describe.skipIf(!external && !process.env.WIDGET_ENGINES).each(engines)("hostile
       [false, true],
       [false, false],
     ])("guard %p, header %p", async (guard, header) => {
-      const { out, heard } = await visit({ guard, header, gate: false }, "widget", { leave });
+      const { out, heard } = await visit({ guard, header, gate }, "widget", { leave });
       // "left" proves that the widget ran up to its navigation.
       expect({ out, heard }).toEqual({ out: { left: "yes" }, heard: engine === "chromium" && !header ? ["away"] : [] });
     }, 100_000);
@@ -111,7 +125,7 @@ describe.skipIf(!external && !process.env.WIDGET_ENGINES).each(engines)("hostile
   // An unguarded widget can break its own page, so no report is required here.
   // Proves that the tests above would notice: without the guard the same page gets out.
   test("something leaves without the guard", async () => {
-    const { heard } = await visit({ guard: false, header: false, gate: false }, "widget", { patience: 30_000 });
+    const { heard } = await visit({ guard: false, header: false, gate }, "widget", { patience: 30_000 });
     console.log(engine, "without the guard the listeners heard:", heard.join(", "));
     expect(heard).not.toEqual([]);
   }, 100_000);

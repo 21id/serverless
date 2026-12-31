@@ -109,9 +109,10 @@ const SCRIPT = "/_21id/widget.js";
 const PROBE = "/_21id/widget-probe";
 
 /**
- * Firefox gets no widgets until the hostile suite (test/browser) has passed in it. This line enables it.
+ * The oldest Firefox that gets widgets: the one the hostile suite (test/browser) passed in on CI.
+ * Raising or lowering it needs a green suite in that version.
  */
-export const FIREFOX_WIDGETS = false;
+export const FIREFOX_MINIMUM = 162;
 
 /** What a widget folder may hold. Anything else is refused at deploy: a type we do not know could be a script or a page. */
 const TYPES: Record<string, string> = {
@@ -239,7 +240,7 @@ const COMMON = {
  *
  * Chromium connects to the destination when a frame navigates itself, before frame-src refuses the
  * request, and nothing but Connection-Allowlist prevents that. So the header is tried: a request it
- * must refuse. Without it, only WebKit (and Firefox, once enabled) may run widgets.
+ * must refuse. Without it, only WebKit and Firefox from FIREFOX_MINIMUM on may run widgets.
  */
 const FRAME_SCRIPT = `(() => {
   const script = document.currentScript;
@@ -248,7 +249,8 @@ const FRAME_SCRIPT = `(() => {
   const supported = async () => {
     if (!(await reaches(place.probe))) return reaches(self);
     // Every browser of Apple's engine says so, also Chrome on an iPhone.
-    return navigator.vendor === "Apple Computer, Inc." || (${FIREFOX_WIDGETS} && "mozInnerScreenX" in window);
+    return navigator.vendor === "Apple Computer, Inc." ||
+      ("mozInnerScreenX" in window && Number(/ Firefox\\/(\\d+)/.exec(navigator.userAgent)?.[1]) >= ${FIREFOX_MINIMUM});
   };
   const frame = document.createElement("iframe");
   frame.setAttribute("sandbox", "allow-scripts");
