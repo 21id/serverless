@@ -168,6 +168,41 @@ describe("connect across reloads", () => {
     expect(sessionStorage.getItem("21id:session")).toBeNull();
   });
 
+  test("a renewed session that was never accepted is not renewed again, however late", async () => {
+    await enter();
+    refuse = true;
+    await (await connect())!.fetch("/api/x");
+    await comeBack();
+    // A reload restores the renewed session; refusing it must not leave the page.
+    const later = (await connect())!;
+    expect((await later.fetch("/api/x")).status).toBe(401);
+    expect(assigned).toBe("");
+  });
+
+  test("an accepted session may be renewed when it ends later", async () => {
+    await enter();
+    refuse = true;
+    await (await connect())!.fetch("/api/x");
+    const next = await comeBack();
+    refuse = false;
+    expect((await next.fetch("/api/x")).status).toBe(200);
+    refuse = true;
+    await next.fetch("/api/x");
+    expect(assigned).toContain("/oauth2/auth");
+  });
+
+  test("requests refused together start one sign-in", async () => {
+    await enter();
+    refuse = true;
+    const kept = (await connect())!;
+    let starts = 0;
+    const original = location.assign;
+    location.assign = (url: string | URL) => (starts++, original.call(location, url));
+    await Promise.all([kept.fetch("/api/a"), kept.fetch("/api/b"), kept.fetch("/api/c")]);
+    location.assign = original;
+    expect(starts).toBe(1);
+  });
+
   test("asking for a permission again tells 21ID to show the question", async () => {
     await signIn({ clientId: "app1", scope: "openid school:read", prompt: "consent" });
     expect(new URL(assigned).searchParams.get("prompt")).toBe("consent");

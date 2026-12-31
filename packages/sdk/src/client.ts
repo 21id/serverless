@@ -9,8 +9,6 @@ const RENEWED_KEY = "21id:renewed";
 const DEFAULT_SCOPE = "openid profile";
 /** A session about to end is not worth starting a page with. */
 const EXPIRY_MARGIN = 30_000;
-/** A new session refused this soon after a renewal: the refusal is the app's own, and another sign-in would only loop. */
-const RENEW_ONCE = 60_000;
 
 export type Theme = "light" | "dark";
 export interface Launch {
@@ -238,7 +236,10 @@ function restore<U>(scope: string): Kept<U> | null {
 
 export interface Connection<U = { sub: string; nickname: string; campus?: string; wave?: string }> {
   user: U;
-  /** `fetch` for your own `/api/*` with the session attached; signs in again once on 401. */
+  /**
+   * `fetch` for your own `/api/*` with the session attached; signs in again once on 401. Answer 401
+   * only when the app session has ended. A 401 that comes back means: offer "Sign in again".
+   */
   fetch(path: string, init?: RequestInit): Promise<Response>;
 }
 
@@ -266,6 +267,7 @@ export async function connect<U = Connection["user"]>(
   };
 
   let renew: () => Promise<Exchange<U> | null>;
+  let accepted = () => {};
   let opened: Exchange<U>;
   const launched = await launch();
   if (launched) {
@@ -289,13 +291,18 @@ export async function connect<U = Connection["user"]>(
       opened = await exchange({ access_token: tokens.accessToken });
       sessionStorage.setItem(SESSION_KEY, JSON.stringify({ ...opened, scope: tokens.scope }));
     }
-    renew = async () => {
-      sessionStorage.removeItem(SESSION_KEY);
-      if (!kept && Date.now() - Number(sessionStorage.getItem(RENEWED_KEY)) < RENEW_ONCE) return null;
-      sessionStorage.setItem(RENEWED_KEY, String(Date.now()));
-      await start();
-      return null;
-    };
+    accepted = () => sessionStorage.removeItem(RENEWED_KEY);
+    let renewing: Promise<null> | undefined;
+    // Requests refused together leave the page once: a second start would replace the first one's state.
+    renew = () =>
+      (renewing ??= (async () => {
+        sessionStorage.removeItem(SESSION_KEY);
+        // The last renewal brought a session that was never accepted: another would only loop.
+        if (sessionStorage.getItem(RENEWED_KEY)) return null;
+        sessionStorage.setItem(RENEWED_KEY, "1");
+        await start();
+        return null;
+      })());
   }
 
   let { session, user } = opened;
@@ -310,6 +317,7 @@ export async function connect<U = Connection["user"]>(
     user,
     async fetch(path, init) {
       const response = await send(path, init);
+      if (response.ok) accepted();
       if (response.status !== 401) return response;
       const next = await renew();
       if (!next) return response;
