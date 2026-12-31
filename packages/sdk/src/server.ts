@@ -243,7 +243,8 @@ export type Api21Method =
   /** Also need the signed-in student to be a 21ID global administrator. */
   | "moderated.admin_list"
   | "moderated.admin_update"
-  | "moderated.admin_delete";
+  | "moderated.admin_delete"
+  | "moderated.admin_decide";
 /** `logtime` needs `school:logtime:read`, `feedback` needs `school:feedback:read`, the rest `school:read`. */
 export type School21OwnMethod = "profile" | "projects" | "points" | "xpHistory" | "skills" | "coalition" | "badges" | "logtime" | "feedback";
 /** Need the admin-granted `school:students:read` scope. */
@@ -322,8 +323,10 @@ export interface ModeratedWallItem {
 }
 /**
  * `moderated.admin_list` {status?, q?, after?}; `admin_update` {id, text, revision} answers the item,
- * `admin_delete` {id, revision} answers {ok: true}. Errors: `admin_required`, `busy` (approved or
- * sending), `revision_changed`, `not_editable` (update of a rejected, failed or removed item).
+ * `admin_delete` {id, revision} answers {ok: true}. `admin_decide` {id, decision, reason?, revision}
+ * approves or rejects a pending item and answers it; `decision` is "approved" or "rejected".
+ * Errors: `admin_required`, `busy` (approved or sending), `revision_changed`, `not_editable` (update
+ * of a rejected, failed or removed item), `already_decided`.
  */
 export interface ModeratedAdminItem {
   id: string;

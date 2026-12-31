@@ -93,6 +93,7 @@ const ID21: Record<string, (params: any) => unknown> = {
   "moderated.admin_list": () => ({ items: [adminItem], next: null }),
   "moderated.admin_update": ({ text }) => ({ ...adminItem, text: String(text), edited: true, revision: 1 }),
   "moderated.admin_delete": () => ({ ok: true }),
+  "moderated.admin_decide": ({ decision }) => ({ ...adminItem, status: String(decision), revision: 1 }),
   // One signed, and one secret: guess "friend" to reveal it.
   "moderated.received": () => ({
     items: [
@@ -119,6 +120,7 @@ const SCOPE: Record<string, string> = {
   "moderated.admin_list": "messages:moderated",
   "moderated.admin_update": "messages:moderated",
   "moderated.admin_delete": "messages:moderated",
+  "moderated.admin_decide": "messages:moderated",
 };
 const SCHOOL_SCOPE: Record<string, string> = { logtime: "school:logtime:read", feedback: "school:feedback:read" };
 
