@@ -1,5 +1,6 @@
 {
   "name": "21id-cli",
+  "license": "MIT",
   "version": "0.1.0",
   "type": "module",
   "description": "Build, run and deploy 21ID mini-apps",
