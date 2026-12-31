@@ -20,7 +20,7 @@ cd serverless && bun install
 (cd packages/cli && bun link)   # puts `21id` on your PATH
 cd ..
 
-21id init my-app && cd my-app && bun install
+21id init my-app && cd my-app && bun install   # the SDK comes from ./vendor
 21id dev                        # local portal with a made-up student; Ctrl+C stops it
 21id login && 21id link
 21id deploy
