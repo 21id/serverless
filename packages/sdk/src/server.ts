@@ -239,7 +239,11 @@ export type Api21Method =
   | "moderated.mine"
   | "moderated.received"
   | "moderated.guess"
-  | "moderated.wall";
+  | "moderated.wall"
+  /** Also need the signed-in student to be a 21ID global administrator. */
+  | "moderated.admin_list"
+  | "moderated.admin_update"
+  | "moderated.admin_delete";
 /** `logtime` needs `school:logtime:read`, `feedback` needs `school:feedback:read`, the rest `school:read`. */
 export type School21OwnMethod = "profile" | "projects" | "points" | "xpHistory" | "skills" | "coalition" | "badges" | "logtime" | "feedback";
 /** Need the admin-granted `school:students:read` scope. */
@@ -260,7 +264,7 @@ const call = <T>(api: "21id" | "school21", method: string, params: object, sessi
 /** A student is named by nickname, a tribe and a wave by the names `directory.search` returns. */
 /** `tree` is delivered to nobody: the approved message shows on `moderated.wall`. */
 export type ModeratedAudience = { type: "user" | "tribe" | "wave"; value: string } | { type: "tree" };
-export type ModeratedStatus = "pending" | "approved" | "rejected" | "sending" | "sent" | "failed";
+export type ModeratedStatus = "pending" | "approved" | "rejected" | "sending" | "sent" | "failed" | "removed";
 export interface ModeratedAuthor {
   nickname: string;
   photo_url: string | null;
@@ -280,6 +284,8 @@ export interface ModeratedSubmitted {
 }
 export interface ModeratedMineItem {
   id: string;
+  /** A moderator changed the text; say so where it is shown under the author's name. */
+  edited?: true;
   audience: ModeratedAudience;
   text: string;
   signed: boolean;
@@ -292,6 +298,8 @@ export interface ModeratedMineItem {
 }
 export interface ModeratedReceivedItem {
   id: string;
+  /** A moderator changed the text; say so where it is shown under the author's name. */
+  edited?: true;
   audience_type: Exclude<ModeratedAudience["type"], "tree">;
   text: string;
   received_at: string;
@@ -305,12 +313,32 @@ export interface ModeratedReceivedItem {
 /** `moderated.wall`: approved tree messages of this app. An unsigned one stays anonymous for good. */
 export interface ModeratedWallItem {
   id: string;
+  /** A moderator changed the text; say so where it is shown under the author's name. */
+  edited?: true;
   text: string;
   signed: boolean;
   author?: ModeratedAuthor;
   approved_at: string;
 }
-/** `moderated.mine`, `moderated.received` and `moderated.wall`: pass `next` back as `after`. */
+/**
+ * `moderated.admin_list` {status?, q?, after?}; `admin_update` {id, text, revision} answers the item,
+ * `admin_delete` {id, revision} answers {ok: true}. Errors: `admin_required`, `busy` (approved or
+ * sending), `revision_changed`, `not_editable` (update of a rejected, failed or removed item).
+ */
+export interface ModeratedAdminItem {
+  id: string;
+  author: { nickname: string };
+  audience: ModeratedAudience;
+  /** Empty once removed. */
+  text: string;
+  signed: boolean;
+  status: ModeratedStatus;
+  edited: boolean;
+  revision: number;
+  created_at: string;
+  sent_at?: string;
+}
+/** `moderated.mine`, `moderated.received`, `moderated.wall` and `moderated.admin_list`: pass `next` back as `after`. */
 export interface ModeratedPage<T> {
   items: T[];
   next: string | null;

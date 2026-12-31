@@ -20,6 +20,7 @@ const graph = {
 const feedback = { averageVerifierPunctuality: 4, averageVerifierInterest: 3.5, averageVerifierThoroughness: 3.8, averageVerifierFriendliness: 3.9 };
 const author = { nickname: "friend", photo_url: null };
 const date = "2026-12-20T10:00:00Z";
+const adminItem = { id: "dev-thanks", author: { nickname: "devstud" }, audience: { type: "user", value: "friend" }, text: "Thank you for the review!", signed: false, status: "pending", edited: false, revision: 0, created_at: date };
 const DAY = 86_400_000;
 const day = (ms: number) => new Date(ms).toISOString().slice(0, 10);
 
@@ -88,6 +89,10 @@ const ID21: Record<string, (params: any) => unknown> = {
     ],
     next: null,
   }),
+  // `21id dev` treats its student as a global administrator.
+  "moderated.admin_list": () => ({ items: [adminItem], next: null }),
+  "moderated.admin_update": ({ text }) => ({ ...adminItem, text: String(text), edited: true, revision: 1 }),
+  "moderated.admin_delete": () => ({ ok: true }),
   // One signed, and one secret: guess "friend" to reveal it.
   "moderated.received": () => ({
     items: [
@@ -111,6 +116,9 @@ const SCOPE: Record<string, string> = {
   "moderated.received": "messages:moderated",
   "moderated.guess": "messages:moderated",
   "moderated.wall": "messages:moderated",
+  "moderated.admin_list": "messages:moderated",
+  "moderated.admin_update": "messages:moderated",
+  "moderated.admin_delete": "messages:moderated",
 };
 const SCHOOL_SCOPE: Record<string, string> = { logtime: "school:logtime:read", feedback: "school:feedback:read" };
 
