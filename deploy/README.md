@@ -128,6 +128,33 @@ Encrypt the archive (it holds student data) before copying it off the server. St
 read. Restore by extracting into the empty volume, then `chown -R 1000:1000`. Caddy certificates are
 in `caddy-data` and are re-issued if lost (mind Let's Encrypt rate limits).
 
+### Erased apps
+
+web-app erases an app (withdrawal, account deletion) with `DELETE /internal/apps/{id}` on the host.
+Releases, secrets, logs and databases go at once; `_erased/<id>` on the `data` volume keeps the id
+and the time, so the id cannot be used again.
+
+**Backups still hold the erased data** until they expire: versions with their source, encrypted
+secrets, logs, and the SQLite and KV files. Give backups a fixed lifetime. Docker's and Caddy's own
+logs, and certificates Caddy got for a custom domain, are not rewritten either.
+
+A restore would bring erased apps back. Keep the list of tombstones from before it, and hand them to
+the host as unfinished erases, which it carries out when it starts:
+
+```bash
+docker compose stop host sql
+# 1. Before restoring: the ids erased so far.
+docker run --rm -v 21id-serverless_data:/data alpine ls /data/_erased > erased.txt
+# 2. Restore both volumes. Then mark every id as unfinished:
+docker run --rm -i -v 21id-serverless_data:/data alpine sh -c 'mkdir -p /data/_erased && while read -r name; do
+  id=${name%.pending}; rm -f "/data/_erased/$id"
+  printf "{\"id\":\"%s\"}" "$id" > "/data/_erased/$id.pending"
+done; chown -R 1000:1000 /data/_erased' < erased.txt
+docker compose start sql host
+```
+
+Keep `erased.txt` outside the backups; if the old volume is lost, repeat the deletions from web-app.
+
 ## Update and rollback
 
 ```bash

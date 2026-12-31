@@ -1,4 +1,4 @@
-import { mkdirSync, readFileSync, statSync } from "node:fs";
+import { mkdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { RpcError } from "./errors.ts";
 import { gate } from "./limits.ts";
@@ -32,6 +32,8 @@ interface Worker {
 export interface Store {
   call(appId: string, method: string, params: Record<string, unknown>): Promise<unknown>;
   sizes(appId: string): { db_bytes: number; kv_bytes: number } | Promise<{ db_bytes: number; kv_bytes: number }>;
+  /** Removes the databases of an app for good; later calls for it are refused. */
+  erase(appId: string): Promise<void>;
   close(): void;
 }
 
@@ -57,6 +59,7 @@ export class AppStore implements Store {
   /** Killed processes that have not exited yet and may still hold SQLite locks. */
   #exiting = new Map<string, Promise<unknown>>();
   #next = 0;
+  #erased = new Set<string>();
   #queued = new Map<string, number>();
   #used = new Map<string, { minute: number; ms: number }>();
   #turn: ReturnType<typeof gate>;
@@ -76,6 +79,7 @@ export class AppStore implements Store {
 
   call(appId: string, method: string, params: Record<string, unknown>): Promise<unknown> {
     appDir(this.dataDir, appId);
+    if (this.#erased.has(appId)) return Promise.reject(new RpcError(410, "app_erased", "This application was erased"));
     const queued = this.#queued.get(appId) ?? 0;
     if (queued >= (this.options.maxQueued ?? 16)) {
       return Promise.reject(new RpcError(429, "db_busy", "Too many database calls at once", { retry_after: 1 }));
@@ -97,7 +101,7 @@ export class AppStore implements Store {
     );
     this.#queues.set(
       appId,
-      result.catch(() => {}).finally(() => this.#queued.set(appId, this.#queued.get(appId)! - 1)),
+      result.catch(() => {}).finally(() => this.#queued.set(appId, (this.#queued.get(appId) ?? 1) - 1)),
     );
     return result;
   }
@@ -204,6 +208,21 @@ export class AppStore implements Store {
       }
     };
     return { db_bytes: size("db.sqlite"), kv_bytes: size("kv.sqlite") };
+  }
+
+  async erase(appId: string): Promise<void> {
+    const dir = appDir(this.dataDir, appId);
+    this.#erased.add(appId);
+    // Calls accepted before this one run to their end; then their process goes, and only then the files.
+    await this.#queues.get(appId);
+    const worker = this.#workers.get(appId);
+    if (worker) this.#kill(appId, worker);
+    await this.#exiting.get(appId);
+    // Removes a link itself, never what it points to.
+    rmSync(dir, { recursive: true, force: true });
+    this.#queues.delete(appId);
+    this.#queued.delete(appId);
+    this.#used.delete(appId);
   }
 
   close() {

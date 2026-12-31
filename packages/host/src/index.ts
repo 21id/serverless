@@ -5,7 +5,7 @@ import { blockList, startEgress, type EgressOptions } from "./egress.ts";
 import { bearer, forwardHeaders, readJsonBody, readLimited, sameSecret } from "./http.ts";
 import { addressKey, concurrency, gate, rateLimiter } from "./limits.ts";
 import { PREVIEW_COOKIE, PREVIEW_PARAM, previewExpiry } from "./preview.ts";
-import { Releases } from "./releases.ts";
+import { erasedError, Releases } from "./releases.ts";
 import { DOCS_ORIGIN, PORTAL_ORIGIN, retryPage, serveStatic, staticHeaders } from "./static.ts";
 import { AppStore, type Store } from "./store.ts";
 import { Supervisor, type Runner } from "./supervisor.ts";
@@ -111,7 +111,8 @@ export async function startHost(options: HostOptions) {
   let names = new Map<string, string>();
   let loaded = false;
   async function refresh() {
-    const items = await web.apps();
+    // web-app may still list an erased app: the tombstone wins.
+    const items = (await web.apps()).filter((a) => !releases.erased(a.id));
     const nextApps = new Map(items.map((a) => [a.id, a]));
     const nextNames = new Map<string, string>();
     for (const app of items) {
@@ -158,6 +159,8 @@ export async function startHost(options: HostOptions) {
   async function invoke(app: HostedApp, path: string, init: { method: string; headers: Headers; body?: Uint8Array<ArrayBuffer> }, timeoutMs: number) {
     const dir = releases.activeDir(app.id);
     if (!dir || !(await Bun.file(join(dir, "server.js")).exists())) throw new RpcError(404, "not_found", "This app has no server");
+    // Checked with nothing awaited before the container is asked for: an erase cannot slip in between.
+    if (releases.erased(app.id)) throw new RpcError(404, "not_found", "Unknown application");
     return supervisor.with(app.id, tenant(app), async (address) => {
       let response: Response;
       let body: Uint8Array<ArrayBuffer>;
@@ -291,6 +294,35 @@ export async function startHost(options: HostOptions) {
     }
   }
 
+  const erasing = new Map<string, Promise<void>>();
+  /**
+   * Removes all data of an app, leaving a tombstone. Closes the app first, so that nothing can
+   * write while files go. Safe to repeat: what a failure or a crash left is removed next time.
+   */
+  function erase(appId: string): Promise<void> {
+    let running = erasing.get(appId);
+    if (!running) erasing.set(appId, (running = wipe(appId).finally(() => erasing.delete(appId))));
+    return running;
+  }
+  async function wipe(appId: string): Promise<void> {
+    try {
+      if (!releases.bury(appId)) return;
+      // No more visitors, custom domains, schedules or widgets.
+      apps.delete(appId);
+      for (const [name, id] of names) if (id === appId) names.delete(name);
+      requests.delete(appId);
+      await supervisor.stop(appId);
+      // The supervisor only logs a failed stop; here it must not pass for success.
+      await options.runner.stop(appId);
+      await store.erase(appId);
+      releases.remove(appId);
+      releases.erasedFully(appId);
+    } catch (error) {
+      console.error(`erase of ${appId} failed:`, (error as Error).message);
+      throw new RpcError(500, "erase_failed", "Not everything could be erased yet; repeat the request");
+    }
+  }
+
   // What an owner reads or undoes: shared by the CLI's deploy API and web-app's internal calls.
   async function inspect(appId: string, resource: "deployments" | "rollback" | "logs" | "usage", request: Request, url: URL): Promise<Response> {
     if (resource === "deployments") {
@@ -401,6 +433,7 @@ export async function startHost(options: HostOptions) {
         throw new RpcError(413, "quota_exceeded", "Your applications use all the disk space allowed to one owner");
       }
       const archive = await readLimited(request, ARCHIVE_LIMITS.archive);
+      if (releases.erased(appId)) throw erasedError();
       // Asked right before versions are removed: a widget approved a second ago is pinned too.
       const known = await refresh().then(() => apps.get(appId), () => undefined);
       const external = Boolean((known ?? apps.get(appId))?.external);
@@ -448,6 +481,7 @@ export async function startHost(options: HostOptions) {
     if (!token) throw new RpcError(401, "invalid_token", "Sign in with 21ID");
     const grant = await web.authorize(token, appId, action);
     if (grant.allowed !== true) throw new RpcError(403, "forbidden", "You cannot manage this application");
+    if (releases.erased(appId)) throw erasedError();
 
     if (files) return versionFiles(appId, Number(files[2]), files[3]!);
 
@@ -478,6 +512,14 @@ export async function startHost(options: HostOptions) {
       requireToken(options.internalToken, "Internal");
       await started();
       return Response.json({ items: [...names.keys()].filter((n) => n !== appsDomain && !n.endsWith(`.${appsDomain}`)) });
+    }
+    // The full shape of an id: anything else is not a path below the data folder.
+    const whole = /^\/internal\/apps\/([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})$/.exec(url.pathname);
+    if (whole && request.method === "DELETE") {
+      requireToken(options.internalToken, "Internal");
+      await booted;
+      await erase(whole[1]!);
+      return new Response(null, { status: 204 });
     }
     const widget = /^\/internal\/apps\/([0-9a-f-]{36})\/widget$/.exec(url.pathname);
     if (widget && request.method === "POST") {
@@ -630,6 +672,8 @@ export async function startHost(options: HostOptions) {
         params: p.params ?? {},
       });
     } else {
+      // The body was read after the token was checked: the app may have been erased meanwhile.
+      if (releases.erased(appId)) throw erasedError();
       result = await store.call(appId, method, p);
     }
     return Response.json({ result });
@@ -691,12 +735,18 @@ export async function startHost(options: HostOptions) {
   }
 
   await supervisor.reset().catch(warn("runner reset"));
+  // Erases cut short by a crash, also retried below in case the databases or Docker were not ready.
+  const finishErasing = async () => {
+    for (const appId of releases.unfinished()) await erase(appId).catch(() => {});
+  };
+  await finishErasing();
   release();
   await started();
   const timers = [
     setInterval(() => refresh().catch(warn("app list refresh")), 30_000),
     setInterval(() => supervisor.sweep().catch(warn("idle sweep")), 15_000),
     setInterval(() => tick().catch(warn("schedules")), 10_000),
+    setInterval(() => finishErasing(), 60_000),
   ];
 
   return {

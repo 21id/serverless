@@ -18,6 +18,7 @@ export function remoteStore(socket: string): Store {
   return {
     call: async (appId, method, params) => (await request("/call", { appId, method, params })).result,
     sizes: (appId) => request("/sizes", { appId }),
+    erase: async (appId) => void (await request("/erase", { appId })),
     close() {},
   };
 }

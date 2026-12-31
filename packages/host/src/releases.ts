@@ -1,6 +1,6 @@
 // Everything on disk that belongs to one app: versions, secrets and logs.
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from "node:crypto";
-import { appendFileSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { appendFileSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join, relative, sep } from "node:path";
 import { parseCron, type Cron } from "./cron.ts";
 import { RpcError } from "./errors.ts";
@@ -75,13 +75,81 @@ function parseSchedules(manifest: { schedules?: unknown }): Schedule[] {
   });
 }
 
+/** The answer to anything that would write data of an erased app. */
+export const erasedError = () => new RpcError(410, "app_erased", "This application was erased");
+
+/**
+ * Tombstones of erased apps, one file each below `_erased`: `<id>.pending` while data may be
+ * left, `<id>` once it is gone. A file holds the id and the time, nothing else. They are never
+ * removed, so an id cannot be used again.
+ */
+const TOMBSTONES = "_erased";
+const PENDING = ".pending";
+
 export class Releases {
   #schedules = new Map<string, Schedule[]>();
   #seq = new Map<string, number>();
+  #erased = new Set<string>();
+  #pending = new Set<string>();
   constructor(
     private dataDir: string,
     private secretKey: Buffer,
-  ) {}
+  ) {
+    let names: string[] = [];
+    try {
+      names = readdirSync(join(dataDir, TOMBSTONES));
+    } catch (error) {
+      if ((error as { code?: string }).code !== "ENOENT") throw error;
+    }
+    for (const name of names) {
+      if (name.endsWith(".tmp")) continue;
+      const id = name.endsWith(PENDING) ? name.slice(0, -PENDING.length) : name;
+      this.#erased.add(id);
+      if (id !== name) this.#pending.add(id);
+    }
+  }
+
+  erased(appId: string): boolean {
+    return this.#erased.has(appId);
+  }
+
+  /** Apps whose erase did not finish. */
+  unfinished(): string[] {
+    return [...this.#pending];
+  }
+
+  /** From now on nothing is written for the app. False when its data is already gone. */
+  bury(appId: string): boolean {
+    // Refuses anything that is not an application id, before a path is made of it.
+    appDir(this.dataDir, appId);
+    if (this.#erased.has(appId)) return this.#pending.has(appId);
+    writeJson(join(this.dataDir, TOMBSTONES, appId + PENDING), { id: appId, at: new Date().toISOString() });
+    this.#erased.add(appId);
+    this.#pending.add(appId);
+    return true;
+  }
+
+  /** Everything this class keeps for an app. A link is removed itself, never followed. */
+  remove(appId: string) {
+    this.#schedules.delete(appId);
+    this.#seq.delete(appId);
+    const dir = appDir(this.dataDir, appId);
+    let link = false;
+    try {
+      link = lstatSync(dir).isSymbolicLink();
+    } catch (error) {
+      if ((error as { code?: string }).code !== "ENOENT") throw error;
+    }
+    if (link) unlinkSync(dir);
+    else rmSync(dir, { recursive: true, force: true });
+  }
+
+  /** Marks the erase of a buried app as complete. */
+  erasedFully(appId: string) {
+    const path = join(this.dataDir, TOMBSTONES, appId);
+    renameSync(path + PENDING, path);
+    this.#pending.delete(appId);
+  }
 
   #path(appId: string, ...parts: string[]) {
     return join(appDir(this.dataDir, appId), ...parts);
@@ -118,6 +186,7 @@ export class Releases {
 
     checkWidgetFiles(widgets, files);
 
+    if (this.erased(appId)) throw erasedError();
     const state = this.state(appId);
     const version = state.last + 1;
     const root = this.#path(appId, "versions", String(version));
@@ -150,6 +219,7 @@ export class Releases {
   }
 
   rollback(appId: string, version?: number): number {
+    if (this.erased(appId)) throw erasedError();
     const state = this.state(appId);
     const target =
       version === undefined
@@ -240,6 +310,7 @@ export class Releases {
   }
 
   setSecret(appId: string, name: string, value: unknown) {
+    if (this.erased(appId)) throw erasedError();
     if (!SECRET_NAME.test(name)) throw new RpcError(422, "invalid_name", "Use A-Z, 0-9 and _; reserved names are refused");
     if (typeof value !== "string" || Buffer.byteLength(value) > 4096 || value.includes("\0")) {
       throw new RpcError(422, "invalid_value", "A secret is text up to 4 KB");
@@ -254,6 +325,7 @@ export class Releases {
   }
 
   deleteSecret(appId: string, name: string) {
+    if (this.erased(appId)) throw erasedError();
     const all = this.#stored(appId);
     if (!Object.hasOwn(all, name)) throw new RpcError(404, "not_found", "No such secret");
     delete all[name];
@@ -297,6 +369,8 @@ export class Releases {
   }
 
   log(appId: string, level: string, message: string) {
+    // A late line, from a proxy connection or a schedule, must not recreate the folder.
+    if (this.erased(appId)) return;
     let seq = this.#seq.get(appId) ?? this.#entries(appId).at(-1)?.seq ?? 0;
     this.#seq.set(appId, ++seq);
     // Control characters could rewrite a developer's terminal.
