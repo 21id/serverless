@@ -12,6 +12,7 @@ connect<U>(options?: { scope?: string }): Promise<{ user: U; fetch(path: string,
 launch(options?: { timeout?: number }): Promise<{ data: string; theme: "light" | "dark"; lang: string; safeArea } | null>
 theme(): "light" | "dark"
 close(): void
+imageBase64(source: Blob | HTMLCanvasElement | OffscreenCanvas): Promise<string>   // the `image` of a message, within 700000 characters
 openLink(url: string): void   // https only
 onBack(handler: () => void): { setCanGoBack(canGoBack: boolean): void; destroy(): void }   // Telegram's Back button
 signIn(options: { clientId: string; redirectUri?: string; scope?: string; prompt?: "consent"; issuer?: string; fetch? }): Promise<{ accessToken: string; idToken?: string; scope: string } | null>
@@ -62,9 +63,13 @@ log.info(...args) / log.warn(...args) / log.error(...args)   // shown by `21id l
   `messages:moderated`; every message is approved by an administrator before delivery). `moderated.submit` also answers
   `sender_paused` (403) and, after repeated `audience_empty`, `rate_limited` (429). `moderated.mine`
   leaves `recipients` and `delivered` out for a single-student audience.
+- `messages.send` and `moderated.submit` take an optional `image` (base64 JPEG, PNG or WebP). `messages.send`
+  then needs the admin-granted `messages:images` too.
+- The session `user` has `account_type` (`adm` or `sup`) for 21ID staff; it is absent or null for students
+  and grants no rights.
 - `School21OwnMethod`: `profile`, `projects`, `points`, `xpHistory`, `skills`, `coalition`, `badges`
   (`school:read`), `logtime` (`school:logtime:read`), `feedback` (`school:feedback:read`).
-- Parameter and result types: `Moderated*`, `XpHistory`, `ProjectGraph`, `Logtime`, `Feedback`.
+- Parameter and result types: `MessageSend`, `MessageSent`, `Moderated*`, `XpHistory`, `ProjectGraph`, `Logtime`, `Feedback`.
 - `School21AllMethod`: `campuses`, `campusStudents`, `student`, `studentProjects`, `studentPoints`,
   `studentXpHistory`, `studentCoalition`, `projects.graph`, `project`.
 - Failed runtime calls throw `RpcError` with `code`, `message`, `status` and `retryAfter`.

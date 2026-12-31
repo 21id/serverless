@@ -5,7 +5,7 @@ import { fakeCall, student } from "../src/fakes.ts";
 const SCOPES = ["school:read", "school:students:read", "contacts:read", "communities:read", "card:read", "directory:read", "messages:send", "messages:moderated", "school:logtime:read", "school:feedback:read"];
 const OWN = ["profile", "projects", "points", "xpHistory", "skills", "coalition", "badges", "logtime", "feedback"];
 const OTHERS = ["campuses", "campusStudents", "student", "studentProjects", "studentPoints", "studentXpHistory", "studentCoalition", "projects.graph", "project"];
-const ID21 = ["me", "contacts", "communities", "card", "directory.search", "messages.send", "moderated.submit", "moderated.mine", "moderated.received", "moderated.guess", "moderated.wall", "moderated.admin_list", "moderated.admin_update", "moderated.admin_delete", "moderated.admin_decide"];
+const ID21 = ["me", "contacts", "communities", "card", "directory.search", "messages.send", "moderated.submit", "moderated.mine", "moderated.received", "moderated.guess", "moderated.wall", "moderated.admin_list", "moderated.admin_update", "moderated.admin_delete", "moderated.admin_decide", "moderated.admin_image"];
 const code = (call: () => unknown) => {
   try {
     call();
@@ -42,6 +42,21 @@ describe("the fake platform of 21id dev", () => {
     const range = { from: "2026-01-01", to: "2026-01-07" };
     expect(fakeCall("school21", "logtime", true, SCOPES, range)).toEqual({ week: "2025-12-29", hours: 6.5, next: "2026-01-05" });
     expect(fakeCall("school21", "logtime", true, SCOPES, { ...range, from: "2026-01-05" })).toMatchObject({ next: null });
+  });
+  test("takes images like the platform", () => {
+    const image = "/9j/4AAQSkZJRg==";
+    expect(code(() => fakeCall("21id", "messages.send", true, SCOPES, { image }))).toBe("insufficient_scope");
+    expect(fakeCall("21id", "messages.send", true, [...SCOPES, "messages:images"], { image })).toHaveProperty("status", "accepted");
+    expect(fakeCall("21id", "moderated.submit", true, SCOPES, { image })).toHaveProperty("status", "pending");
+    expect(code(() => fakeCall("21id", "moderated.submit", true, SCOPES, { image: "data:image/png;base64,AAAA" }))).toBe("invalid_image");
+    expect(code(() => fakeCall("21id", "moderated.submit", true, SCOPES, { image: "/9j/" + "A".repeat(700_000) }))).toBe("invalid_params");
+    expect(code(() => fakeCall("21id", "moderated.admin_broadcast", true, SCOPES, {}))).toBe("invalid_params");
+    expect(fakeCall("21id", "moderated.admin_broadcast", true, SCOPES, { image })).toHaveProperty("status", "pending");
+    expect(fakeCall("21id", "moderated.admin_broadcast", true, SCOPES, { image, test: true })).toHaveProperty("status", "approved");
+  });
+  test("lists official messages on the first page only", () => {
+    expect(fakeCall("21id", "moderated.received", true, SCOPES, {})).toMatchObject({ official: [{ audience_type: "all", official: true }] });
+    expect(fakeCall("21id", "moderated.received", true, SCOPES, { after: "x" })).not.toHaveProperty("official");
   });
   test("pages lists and declares the app's scopes on the student", () => {
     expect(fakeCall("school21", "projects", true, SCOPES, { offset: 1 })).toEqual({ projects: [] });

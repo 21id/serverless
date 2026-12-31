@@ -6,6 +6,7 @@ export const student = (scopes: string[]) => ({
   nickname: "devstud",
   campus: "Tashkent",
   wave: "Dev",
+  account_type: null,
   lang: "en",
   sandbox: true,
   scopes,
@@ -22,6 +23,14 @@ const author = { nickname: "friend", photo_url: null };
 const date = "2026-12-20T10:00:00Z";
 const adminItem = { id: "dev-thanks", author: { nickname: "devstud" }, audience: { type: "user", value: "friend" }, text: "Thank you for the review!", signed: false, status: "pending", edited: false, revision: 0, created_at: date };
 const DAY = 86_400_000;
+/** A 1x1 white PNG. */
+const pixel = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4//8/AAX+Av4N70a4AAAAAElFTkSuQmCC";
+
+/** The platform's size and format check; it also re-encodes, which the fake does not. */
+function checkImage(image: unknown) {
+  if (typeof image !== "string" || image.length > 700_000) throw new CliError("invalid_params", "Check image: base64, at most 700000 characters");
+  if (!/^(\/9j\/|iVBORw0KGgo|UklGR)[A-Za-z0-9+/]*={0,2}$/.test(image)) throw new CliError("invalid_image", "Choose a JPEG, PNG or WebP image");
+}
 const day = (ms: number) => new Date(ms).toISOString().slice(0, 10);
 
 /** One week a call, like the platform. */
@@ -68,7 +77,7 @@ const ALL: Record<string, (params: any) => unknown> = {
   project: () => project,
 };
 const ID21: Record<string, (params: any) => unknown> = {
-  me: () => ({ sub: "dev-student", nickname: "devstud", campus: "Tashkent", wave: "Dev" }),
+  me: () => ({ sub: "dev-student", nickname: "devstud", campus: "Tashkent", wave: "Dev", account_type: null }),
   contacts: () => ({ telegram: null, phone: null, other: [], sharing: null }),
   communities: () => ({ items: [] }),
   card: () => ({ card: null }),
@@ -90,12 +99,20 @@ const ID21: Record<string, (params: any) => unknown> = {
     next: null,
   }),
   // `21id dev` treats its student as a global administrator.
-  "moderated.admin_list": () => ({ items: [adminItem], next: null }),
+  "moderated.admin_list": () => ({ items: [{ ...adminItem, has_image: true }], next: null }),
+  "moderated.admin_image": () => ({ image: pixel }),
+  "moderated.admin_broadcast": ({ image, test }) => {
+    checkImage(image);
+    return { id: "dev-official", status: test ? "approved" : "pending", recipients_estimate: 3 };
+  },
   "moderated.admin_update": ({ text }) => ({ ...adminItem, text: String(text), edited: true, revision: 1 }),
   "moderated.admin_delete": () => ({ ok: true }),
   "moderated.admin_decide": ({ decision }) => ({ ...adminItem, status: String(decision), revision: 1 }),
   // One signed, and one secret: guess "friend" to reveal it.
-  "moderated.received": () => ({
+  "moderated.received": ({ after }) => ({
+    ...(!after && {
+      official: [{ id: "dev-official", audience_type: "all", from_name: "Santa", official: true, text: "Happy New Year to everyone!", received_at: date, signed: true, guesses_left: 0 }],
+    }),
     items: [
       { id: "dev-signed", audience_type: "user", text: "You helped me a lot this year.", received_at: date, signed: true, author, guesses_left: 3 },
       { id: "dev-secret", audience_type: "tribe", text: "Glad to be in one tribe with you.", received_at: date, signed: false, guesses_left: 3 },
@@ -121,6 +138,8 @@ const SCOPE: Record<string, string> = {
   "moderated.admin_update": "messages:moderated",
   "moderated.admin_delete": "messages:moderated",
   "moderated.admin_decide": "messages:moderated",
+  "moderated.admin_image": "messages:moderated",
+  "moderated.admin_broadcast": "messages:moderated",
 };
 const SCHOOL_SCOPE: Record<string, string> = { logtime: "school:logtime:read", feedback: "school:feedback:read" };
 
@@ -133,5 +152,11 @@ export function fakeCall(api: string, method: string, signedIn: boolean, scopes:
   const scope = all ? "school:students:read" : api === "school21" ? (SCHOOL_SCOPE[method] ?? "school:read") : SCOPE[method];
   if (scope && !scopes.includes(scope))
     throw new CliError("insufficient_scope", `Permission ${scope} is required: add it to "scopes" in 21id.json`);
+  const { image } = params as { image?: unknown };
+  if (api === "21id" && image !== undefined && (method === "messages.send" || method === "moderated.submit")) {
+    if (method === "messages.send" && !scopes.includes("messages:images"))
+      throw new CliError("insufficient_scope", 'Permission messages:images is required: add it to "scopes" in 21id.json');
+    checkImage(image);
+  }
   return table[method]!(params);
 }
