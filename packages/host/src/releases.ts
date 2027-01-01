@@ -2,19 +2,22 @@
 import { createCipheriv, createDecipheriv, createHash, randomBytes } from "node:crypto";
 import { appendFileSync, lstatSync, mkdirSync, readdirSync, readFileSync, renameSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join, relative, sep } from "node:path";
+import { parseCompatibility, type Compatibility } from "./compatibility.ts";
 import { parseCron, type Cron } from "./cron.ts";
 import { RpcError } from "./errors.ts";
 import { appDir } from "./store.ts";
 import { readArchive, safePath, tarGz } from "./tar.ts";
 import { checkWidgetFiles, parseWidgets, widgetHash, type Widget } from "./widgets.ts";
 
-const KEEP_VERSIONS = 5;
+const KEEP_VERSIONS = 20;
+/** Kept even when the disk allowed to the owner is used up; older ones make room for a deploy. */
+const KEEP_WHEN_FULL = 5;
 const SECRET_NAME = /^(?!TWENTYONE_|BUN_|NODE_|LD_)(?!(?:[A-Z0-9_]*_PROXY|PATH|HOME)$)[A-Z][A-Z0-9_]{0,63}$/;
 const LOG_BYTES = 10 * 1024 * 1024;
 const LOG_AGE = 7 * 24 * 3600 * 1000;
 const READABLE = /^(source|public)\//;
 
-interface Version {
+interface Version extends Compatibility {
   version: number;
   created_at: string;
   by: string;
@@ -167,13 +170,19 @@ export class Releases {
     const files = readArchive(archive);
     const raw = files.get("manifest.json");
     if (!raw) throw new RpcError(422, "invalid_manifest", "manifest.json is missing");
-    let manifest: { appId?: unknown; schedules?: unknown; widgets?: unknown };
+    let manifest: { appId?: unknown; schedules?: unknown; widgets?: unknown; compatibility_date?: unknown; compatibility_flags?: unknown };
     try {
       manifest = JSON.parse(Buffer.from(raw).toString("utf8"));
     } catch {
       throw new RpcError(422, "invalid_manifest", "manifest.json is not JSON");
     }
     if (manifest?.appId !== appId) throw new RpcError(422, "invalid_manifest", "manifest.json names another application");
+    let compatibility: Required<Compatibility>;
+    try {
+      compatibility = parseCompatibility(manifest);
+    } catch (error) {
+      throw new RpcError(422, "invalid_manifest", (error as Error).message);
+    }
     const schedules = parseSchedules(manifest);
     if (schedules.length && !files.has("server.js")) throw new RpcError(422, "invalid_manifest", "Schedules need a server");
 
@@ -204,6 +213,7 @@ export class Releases {
       size: archive.length,
       hash: createHash("sha256").update(archive).digest("hex"),
       source: files.keys().some((name) => name.startsWith("source/")),
+      ...compatibility,
     };
     state.last = state.active = version;
     state.versions.push(entry);
@@ -216,6 +226,26 @@ export class Releases {
     writeJson(this.#path(appId, "state.json"), state);
     this.#schedules.set(appId, schedules);
     return { version: entry, widgets: widgets.map((widget) => ({ ...widget, hash: widgetHash(widget, files) })) };
+  }
+
+  /** Removes the oldest versions nobody needs until `bytes` are free or only the newest few are left. */
+  makeRoom(appId: string, bytes: number, pinned: number[]) {
+    const state = this.state(appId);
+    const before = this.diskBytes(appId);
+    const old = state.versions.filter((v) => !pinned.includes(v.version)).slice(0, -KEEP_WHEN_FULL);
+    for (const { version } of old) {
+      if (before - this.diskBytes(appId) >= bytes) break;
+      if (version === state.active) continue;
+      state.versions = state.versions.filter((v) => v.version !== version);
+      writeJson(this.#path(appId, "state.json"), state);
+      rmSync(this.#path(appId, "versions", String(version)), { recursive: true, force: true });
+    }
+  }
+
+  /** The live version with its date and flags, which never change after the deploy. */
+  active(appId: string): Version | undefined {
+    const { active, versions } = this.state(appId);
+    return versions.find((v) => v.version === active);
   }
 
   rollback(appId: string, version?: number): number {

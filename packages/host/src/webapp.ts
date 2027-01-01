@@ -1,3 +1,4 @@
+import type { Compatibility } from "./compatibility.ts";
 import { RpcError } from "./errors.ts";
 
 export interface WebApp {
@@ -21,6 +22,8 @@ export interface HostedApp {
   pinned_deployments?: number[];
   /** Versions whose widgets students can see now. */
   widget_deployments?: number[];
+  /** What web-app believes is live; absent when it does not know releases yet. */
+  release?: ({ version: number } & Compatibility) | null;
 }
 
 export function webAppClient(webApp: WebApp, token: string) {
@@ -56,10 +59,20 @@ export function webAppClient(webApp: WebApp, token: string) {
     );
   }
   return {
+    /** A call of the AI API with its answer as it comes; the caller ends it. */
+    ai(path: string, appId: string, session: string, version: string | null, body: Uint8Array<ArrayBuffer> | undefined, signal: AbortSignal): Promise<Response> {
+      // Nothing here comes from the app's headers: the id is the one of its container's token.
+      const headers = new Headers({ authorization: `Bearer ${token}`, "x-21id-app": appId, "x-21id-session": session, "content-type": "application/json" });
+      if (version) headers.set("21id-version", version);
+      return Promise.resolve(send(new Request(new URL("/api/internal/mini/ai/" + path, webApp.url), { method: body ? "POST" : "GET", headers, body, redirect: "manual", signal })));
+    },
     apps: async (): Promise<HostedApp[]> => (await request("/apps")).items,
     authorize: (access_token: string, app_id: string, action: string): Promise<{ allowed: boolean; user_id: string }> =>
       request("/authorize", { access_token, app_id, action }),
     widgets: (body: { app_id: string; deployment: number; widgets: object[] }) => request("/widgets", body),
+    release: (body: { app_id: string; version: number } & Required<Compatibility>) => request("/release", body),
+    /** Nicknames of the people who deployed, by id. */
+    people: async (app_id: string, user_ids: string[]): Promise<Record<string, string>> => (await request("/people", { app_id, user_ids })).items ?? {},
     session: (body: { app_id: string; launch_data?: string; access_token?: string }) => request("/session", body),
     call: (body: { app_id: string; session: string | null; api: string; method: string; params: unknown }) => request("/call", body),
     apiLogs: (appId: string) => request(`/api-logs?app_id=${encodeURIComponent(appId)}`),

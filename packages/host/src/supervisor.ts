@@ -59,13 +59,30 @@ export class Supervisor {
 
   /** Run `use` against a started container of the app. */
   async with<T>(appId: string, tenant: Tenant, use: (address: string) => Promise<T>): Promise<T> {
+    const { address, release } = await this.hold(appId, tenant);
+    try {
+      return await use(address);
+    } finally {
+      release();
+    }
+  }
+
+  /** A started container that stays busy until `release` is called, for an answer that outlives the call. */
+  async hold(appId: string, tenant: Tenant): Promise<{ address: string; release: () => void }> {
     const instance = this.#instance(appId, tenant);
     if (!instance.inflight++) instance.busySince = this.#now();
-    try {
-      return await use(await instance.ready);
-    } finally {
+    let held = true;
+    const release = () => {
+      if (!held) return;
+      held = false;
       instance.inflight--;
       instance.lastUsed = this.#now();
+    };
+    try {
+      return { address: await instance.ready, release };
+    } catch (error) {
+      release();
+      throw error;
     }
   }
 

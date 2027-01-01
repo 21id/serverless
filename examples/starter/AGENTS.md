@@ -15,7 +15,7 @@ own thing. No framework, no npm packages: TypeScript, one stylesheet, `@21id/app
 | --- | --- |
 | `21id.json` | slug, app id, static folder, server entry, scopes, schedules |
 | `public/index.html` | the shell: top bar, `<main>`, bottom tabs, sheet, toast |
-| `public/main.ts` | sign-in, state, routes (`#home`, `#list`, `#idea/1`, `#new`, `#me`), screens |
+| `public/main.ts` | opening and sign-in, state, routes (`#home`, `#list`, `#idea/1`, `#new`, `#me`), screens |
 | `public/ui.ts` | `h`, `button`, `state`, `skeleton`, `segmented`, `toast`, `openSheet` |
 | `public/icons.ts` | inline lucide icons |
 | `public/style.css` | colour tokens for both themes, then components |
@@ -55,8 +55,8 @@ own thing. No framework, no npm packages: TypeScript, one stylesheet, `@21id/app
 
 ## Data and safety
 
-- `connect()` signs the student in (launch data inside 21ID, OAuth on a direct visit). Call your
-  API only with `app.fetch`.
+- `open()` starts the app for anyone. Call `app.signIn()` from a button, when an action needs the
+  student; call your own API with `app.fetch`, which never starts a sign-in by itself.
 - On the server call `handleSession` first, then `session(request)`. Take the student from the
   session, never from the request body, and never send another student's `sub` to the browser.
 - Check every input again on the server: type, length, allowed values.

@@ -1,6 +1,7 @@
 import { describe, expect, test } from "bun:test";
 import { join } from "node:path";
 import pkg from "../package.json" with { type: "json" };
+import { NEWEST_DATE } from "@21id/host/compatibility";
 import { run } from "../src/run.ts";
 import { fakeIssuer, testContext } from "./helpers.ts";
 
@@ -150,4 +151,40 @@ test("dev serves until it is interrupted, opening the portal for a person", asyn
   process.emit("SIGINT");
   expect(await done).toBe(0);
   expect(process.listenerCount("SIGINT")).toBe(listening);
+});
+
+describe("compatibility", () => {
+  test("init writes the newest date, and the build carries date and flags", async () => {
+    const t = testContext({ fetch: async () => new Response(null, { status: 500 }) });
+    expect(await run(["init", "board"], t.context)).toBe(0);
+    const config = await Bun.file(join(t.home, "board/21id.json")).json();
+    expect(config.compatibility_date).toBe(NEWEST_DATE);
+    await Bun.write(join(t.home, "board/21id.json"), JSON.stringify({ ...config, compatibility_flags: ["sign_in_on_open"] }));
+    expect(await run(["build", "--dir", "board"], t.context)).toBe(0);
+    expect(await Bun.file(join(t.home, "board/.21id/out/manifest.json")).json()).toMatchObject({ compatibility_date: NEWEST_DATE, compatibility_flags: ["sign_in_on_open"] });
+  });
+
+  test("a date or flag the platform does not know is refused before the build", async () => {
+    for (const bad of [{ compatibility_date: "2999-01-01" }, { compatibility_date: "soon" }, { compatibility_flags: ["nope"] }]) {
+      const t = await signedIn(() => ({}), { appId: APP, ...bad });
+      const result = await t.cli("build");
+      expect(result.code).toBe(1);
+      expect(result.err).toContain("21id.json");
+    }
+  });
+
+  test("versions lists the kept releases and who deployed them", async () => {
+    const release = { created_at: "2027-01-02T03:04:05Z", by: "u1", active: false };
+    const t = await signedIn(() => ({
+      items: [
+        { ...release, version: 2, active: true, by_name: "ada", compatibility_date: "2027-01-01", compatibility_flags: ["sign_in_on_open"] },
+        { ...release, version: 1, by_name: null, compatibility_date: "2026-12-31", compatibility_flags: [] },
+      ],
+    }));
+    const lines = (await t.cli("versions")).out.split("\n");
+    expect(lines[0]).toBe("*  2  2027-01-02T03:04:05.000Z  2027-01-01 sign_in_on_open  ada");
+    expect(lines[1]).toContain("2026-12-31");
+    expect(lines[1]).toEndWith("u1");
+    expect(t.seen.at(-1)).toBe(`GET /v1/apps/${APP}/deployments`);
+  });
 });

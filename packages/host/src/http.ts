@@ -44,6 +44,14 @@ export function bearer(request: Request): string {
 
 const HOP = /^(connection|keep-alive|proxy-.*|te|trailer|transfer-encoding|upgrade|content-length|expect|host|forwarded|x-forwarded-.*|x-real-ip|x-21id-.*)$/i;
 
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/** The anonymous id a page sends with its calls. The browser chooses it, so it proves nothing. */
+export function visitorId(source: Headers): string | null {
+  const id = source.get("x-21id-visitor");
+  return id && UUID.test(id) ? id.toLowerCase() : null;
+}
+
 /** Drop hop-by-hop headers, those named by Connection, and anything that claims to be from us. */
 export function forwardHeaders(source: Headers): Headers {
   const named = new Set(

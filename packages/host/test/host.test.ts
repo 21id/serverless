@@ -279,18 +279,18 @@ test("a schedule never overlaps itself and logs are escaped", async () => {
   expect(line.message).toBe("job \\x1b[2J ran */1 * * * *");
 });
 
-test("rollback returns the earlier code and five versions are kept", async () => {
+test("rollback returns the earlier code and twenty versions are kept", async () => {
   await deploy(APP_A, bundle(APP_A, SERVER));
   await deploy(APP_A, bundle(APP_A, SERVER.replace('"v1"', '"v2"')));
   expect(await (await api(0, "/api/x")).text()).toBe("v2");
   expect((await manage(APP_A, "rollback", { method: "POST" })).status).toBe(200);
   expect(await (await api(0, "/api/x")).text()).toBe("v1");
-  for (let i = 0; i < 6; i++) await deploy(APP_A, bundle(APP_A, SERVER));
+  for (let i = 0; i < 21; i++) await deploy(APP_A, bundle(APP_A, SERVER));
   const { items } = (await (await manage(APP_A, "deployments")).json()) as any;
-  expect(items).toHaveLength(5);
+  expect(items).toHaveLength(20);
   expect(items[0].active).toBe(true);
   expect((await manage(APP_A, "rollback", { method: "POST", body: JSON.stringify({ version: 1 }) })).status).toBe(404);
-  expect(await (await manage(APP_A, "usage")).json()).toMatchObject({ versions: 5 });
+  expect(await (await manage(APP_A, "usage")).json()).toMatchObject({ versions: 20 });
 });
 
 test("web-app reads and rolls back with its own internal token only", async () => {
@@ -303,8 +303,8 @@ test("web-app reads and rolls back with its own internal token only", async () =
   const { items } = (await (await internal("deployments")).json()) as any;
   const target = items[1].version;
   const rolled = await internal("rollback", "internal-token", { method: "POST", body: JSON.stringify({ version: target }) });
-  expect(await rolled.json()).toEqual({ version: target });
-  expect(await (await internal("usage")).json()).toMatchObject({ versions: 5 });
+  expect(await rolled.json()).toMatchObject({ version: target });
+  expect(await (await internal("usage")).json()).toMatchObject({ versions: 20 });
 });
 
 test("requests during a restart wait, and an app that cannot start gives a retrying page", async () => {

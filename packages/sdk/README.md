@@ -35,10 +35,10 @@ button.onclick = async () => {
 - `signIn()` resolves to null when the student declines, or when the page is leaving for sign-in on a direct visit. After the return `open()` has the student in `app.user`.
 - `app.fetch` sends the session when there is one and `x-21id-visitor` always. Let public routes answer without a session.
 - `app.visitor.id` is random, per app and browser. It is not the account and anyone can send any value.
-- On today's platform the student is signed in as soon as the app opens inside 21ID, and `visitor(request)` on the server is null: the platform does not pass the header on yet. Opening as a visitor inside 21ID is coming soon. `21id dev` plays both: tick "New 21ID" on its page.
-- `connect()` is unchanged: use it when the whole app needs the student.
+- Inside 21ID an app with `compatibility_date` `2027-01-01` or later opens without sign-in, and its server gets `visitor(request)`. With an earlier date, or none, the student is signed in as the app opens and `visitor(request)` is null. `21id dev` follows the project's date; the "New 21ID" box on its page switches.
+- `connect()`: use it when the whole app needs the student. Where the app opens without sign-in it asks at once, and throws if the student declines.
 
-On a direct visit `connect()` and `open()` keeps the app session of the tab in `sessionStorage` until it expires (12 hours at most), so a reload needs no sign-in. It ends when the student signs out of 21ID or removes the app.
+On a direct visit `connect()` and `open()` keep the app session of the tab in `sessionStorage` until it expires (12 hours at most), so a reload needs no sign-in. It ends when the student signs out of 21ID or removes the app.
 
 21ID remembers for up to 30 days what the student allowed, including permissions they left off. A button that turns one on must pass `prompt: "consent"` to `signIn`.
 
@@ -63,6 +63,9 @@ verifyLaunch(data: string, options?: { appId?; issuer?; keysUrl?; keys?; now?; f
 db.query<T>(sql: string, params?: SqlValue[]): Promise<{ rows: T[]; changes: number; lastInsertRowid: number }>
 db.batch<T>(statements: { sql: string; params?: SqlValue[] }[]): Promise<QueryResult<T>[]>   // one transaction
 db.migrate(migrations: { id: string; sql: string | string[] }[]): Promise<{ applied: string[] }>
+
+ai(me: Session | null, { appKey? }?): { baseURL; apiKey; defaultHeaders; chat(request: AiRequest): Promise<AiAnswer> }   // needs ai:use
+// chat({ stream: true, ... }) resolves to an async generator of AiChunk
 
 kv.get<T>(key: string): Promise<T | null>
 kv.set(key: string, value: unknown, options?: { ttl?: number }): Promise<void>   // ttl in seconds
@@ -96,3 +99,23 @@ log.info(...args) / log.warn(...args) / log.error(...args)   // shown by `21id l
 - Failed runtime calls throw `RpcError` with `code`, `message`, `status` and `retryAfter`. Calling own data for a visitor throws `Api21Error`, a kind of `RpcError`, without a runtime call.
 - `db`, `kv`, `api21`, `school21` and the session functions need the runtime of `21id dev` or of
   21ID hosting; `verifyLaunch` works on any server.
+
+## AI
+
+`ai(me)` is the AI API of 21ID for the signed-in student, in the OpenAI format. It needs the permission `ai:use` in `scopes`; a visitor (`null`) throws `Api21Error` `unauthenticated`. Server only: never send `apiKey` to a browser.
+
+```ts
+import OpenAI from "openai";
+import { ai, session } from "@21id/app/server";
+
+const me = await session(request);
+const client = new OpenAI(ai(me)); // { baseURL, apiKey, defaultHeaders }
+// or without a library:
+const answer = await ai(me).chat({ messages: [{ role: "user", content: question }], max_tokens: 500 });
+```
+
+AI calls come from your server only; the student's session alone answers 403 `server_only`. On 21ID hosting nothing else is needed. An app hosted elsewhere sends its server API key: `ai(me, { appKey })`, or set `TWENTYONE_APP_KEY`.
+
+A student may make 10 requests a minute in an app. Staff accounts are refused (`not_a_student`).
+
+Models are `21id-fast` (the default of `chat`) and `21id-smart`, which an administrator allows. Leave out `temperature`, `top_p` and `top_k`; forced `tool_choice` works on `21id-fast` only. Errors are `RpcError`s; `student_limit`, `app_budget` and `ai_budget` carry `retryAfter`. Full list: [AI API](https://docs.21id.uz/en/mini-apps/ai).

@@ -35,6 +35,7 @@ export function actions({ account, project }: State): Action[] {
         { label: "API calls", hint: "21ID and School 21", argv: ["api-logs"] },
         { label: "Secrets", hint: "list names", argv: ["secrets", "list"] },
         { label: "Domains", hint: "list custom domains", argv: ["domains", "list"] },
+        { label: "Versions", hint: "with their dates", argv: ["versions"] },
         { label: "Roll back", hint: "to an earlier version", argv: ["rollback"], ask: { prompt: "Version to serve (Ctrl+D cancels, Enter = previous): ", required: false } },
       );
     list.push({ label: "Open", hint: "the app in the browser", argv: ["open"] });

@@ -549,3 +549,5 @@ export const log = {
   warn: (...args: unknown[]) => console.warn(...args),
   error: (...args: unknown[]) => console.error(...args),
 };
+
+export * from "./ai.ts";

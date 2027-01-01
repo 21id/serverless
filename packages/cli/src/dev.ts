@@ -2,12 +2,14 @@ import { watch, type FSWatcher } from "node:fs";
 import { lstat, readdir } from "node:fs/promises";
 import { join, relative, sep } from "node:path";
 import { verifyLaunch } from "@21id/app/server";
+import { has } from "@21id/host/compatibility";
 import { AppStore } from "@21id/host/store";
 import { serveWidget } from "@21id/host/widgets";
 import { COMPILED } from "./assets.ts";
 import { build } from "./build.ts";
 import { CliError, type Context } from "./context.ts";
 import type { Project } from "./project.ts";
+import { fakeAi, serverOnly } from "./fake-ai.ts";
 import { fakeCall, student } from "./fakes.ts";
 
 /** Local data is kept under one id, so linking the project later keeps it. */
@@ -54,7 +56,8 @@ async function snapshot(dir: string, prefix = ""): Promise<string> {
   return seen;
 }
 
-const shell = (appUrl: string, name: string) => `<!doctype html>
+/** `optional`: the project's compatibility date opens the app without sign-in. */
+const shell = (appUrl: string, name: string, optional: boolean) => `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>21ID dev: ${name}</title>
 <style>:root{color-scheme:light dark}html,body{margin:0;height:100%;font:14px system-ui}body{display:flex;flex-direction:column}
@@ -67,11 +70,13 @@ header{flex-wrap:wrap}header button{font:inherit}iframe{flex:1;border:0;width:10
 const frame = document.getElementById("app"), origin = ${JSON.stringify(appUrl)};
 // Two generations of the portal: today's sends launch data at once, the new one only when asked.
 const next = document.getElementById("next"), agreed = "agreed:" + ${JSON.stringify(name)};
-next.checked = localStorage.getItem("next") === "1";
+// The project's compatibility date decides, until the box is ticked the other way.
+const byDate = ${optional}, choice = "next:" + ${JSON.stringify(name)};
+next.checked = (localStorage.getItem(choice) ?? (byDate ? "1" : "0")) === "1";
 const tellServer = () => fetch("/__dev/generation", { method: "POST", body: next.checked ? "new" : "old" });
 tellServer();
 next.onchange = async () => {
-  localStorage.setItem("next", next.checked ? "1" : "0");
+  next.checked === byDate ? localStorage.removeItem(choice) : localStorage.setItem(choice, next.checked ? "1" : "0");
   localStorage.removeItem(agreed);
   await tellServer();
   frame.src = origin;
@@ -197,6 +202,12 @@ export async function startDev(
     async fetch(request) {
       const { pathname } = new URL(request.url);
       if (pathname === "/keys") return Response.json({ keys: [jwk] });
+      const ai = /^\/ai\/(chat\/completions|models)$/.exec(pathname)?.[1];
+      if (ai) {
+        const [own, session = ""] = (request.headers.get("authorization") ?? "").replace(/^Bearer /, "").split(".");
+        if (own !== rpcToken) return serverOnly();
+        return fakeAi(request, ai, sessions.has(session), scopes.includes("ai:use"));
+      }
       if (pathname !== "/rpc" || request.headers.get("authorization") !== `Bearer ${rpcToken}`)
         return new Response(null, { status: 404 });
       try {
@@ -227,6 +238,7 @@ export async function startDev(
         TWENTYONE_APP_ID: appId,
         TWENTYONE_RPC_URL: `${internalUrl}/rpc`,
         TWENTYONE_RPC_TOKEN: rpcToken,
+        TWENTYONE_AI_URL: `${internalUrl}/ai`,
         TWENTYONE_LAUNCH_KEYS_URL: `${internalUrl}/keys`,
       },
       stdout: "inherit",
@@ -240,7 +252,8 @@ export async function startDev(
 
   let portalUrl = "";
   /** The switch of the portal page. Today's platform drops every `x-21id-*` header of a browser. */
-  let newPortal = false;
+  const optional = has(config, "optional_sign_in");
+  let newPortal = optional;
   const publicDir = join(dir, ".21id", "out", "public");
 
   const app = Bun.serve({
@@ -293,7 +306,7 @@ export async function startDev(
       const url = new URL(request.url);
       // Refuse other host names: a website must not reach the dev portal by DNS rebinding.
       if (url.origin !== portalUrl) return new Response(null, { status: 403 });
-      if (url.pathname === "/") return new Response(shell(appUrl, config.slug), { headers: { "content-type": "text/html; charset=utf-8" } });
+      if (url.pathname === "/") return new Response(shell(appUrl, config.slug, optional), { headers: { "content-type": "text/html; charset=utf-8" } });
       if (url.pathname === "/widgets") return new Response(widgetPage(appUrl, (config.widgets ?? []) as any), { headers: { "content-type": "text/html; charset=utf-8" } });
       if (url.pathname === "/__dev/widget-data") {
         const widget = config.widgets?.find((w) => w.key === url.searchParams.get("key"));

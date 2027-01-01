@@ -1,4 +1,4 @@
-import { close, connect, launch, theme as launchTheme, type Connection } from "@21id/app/client";
+import { close, launch, open, theme as launchTheme, type App } from "@21id/app/client";
 import { icon, type IconName } from "./icons.ts";
 import { button, closeSheet, h, openSheet, segmented, skeleton, state, toast } from "./ui.ts";
 
@@ -20,7 +20,7 @@ const label = (category: Category) => CATEGORIES.find(([id]) => id === category)
 const $ = <T extends HTMLElement = HTMLElement>(id: string) => document.getElementById(id) as T;
 const view = $("view");
 
-let app: Connection;
+let app: App;
 /** Null while loading; screens read it, actions change it and render again. */
 let ideas: Idea[] | null = null;
 let failure = "";
@@ -49,6 +49,7 @@ async function saveTheme(theme: Theme) {
 }
 
 async function load() {
+  if (!app.user) return render();
   ideas = null;
   failure = "";
   render();
@@ -76,7 +77,7 @@ const list = (items: Idea[]) => h("div", { class: "card list" }, ...items.map(ro
 const newButton = () => h("a", { class: "btn primary", href: "#new" }, icon("plus"), "Add an idea");
 
 function homeScreen(all: Idea[]) {
-  const { nickname, campus, wave } = app.user;
+  const { nickname, campus, wave } = app.user!;
   const count = (value: number, text: string) => h("div", { class: "card stat" }, h("strong", {}, String(value)), h("span", {}, text));
   return [
     h("section", { class: "card hero" },
@@ -193,7 +194,7 @@ const themeChoice = () =>
   segmented<Theme>("Theme", [["system", "Auto"], ["light", "Light"], ["dark", "Dark"]], chosenTheme, saveTheme);
 
 function meScreen() {
-  const { nickname, campus, wave, sandbox } = app.user as Connection["user"] & { sandbox?: boolean };
+  const { nickname, campus, wave, sandbox } = app.user as NonNullable<App["user"]> & { sandbox?: boolean };
   const fact = (name: string, value?: string) => value && h("div", { class: "fact" }, h("span", {}, name), h("strong", {}, value));
   return [
     h("section", { class: "card me" },
@@ -210,6 +211,15 @@ function meScreen() {
 
 const TITLES = { home: "Starter", list: "Ideas", new: "New idea", idea: "Idea", me: "Me" };
 
+/** What a visitor sees: nothing is asked of the server until they sign in. */
+const welcome = () =>
+  state("bulb", "Ideas from your campus", "Sign in to read them and add your own.",
+    button("Sign in", {
+      class: "btn primary",
+      // On your own domain the page leaves here and comes back signed in.
+      onclick: () => void app.signIn({ reason: "To show your name on your ideas" }).catch((error) => toast(error.message)),
+    }, "user"));
+
 function render() {
   const [route = "home", id] = location.hash.slice(1).split("/");
   const page = (Object.hasOwn(TITLES, route) ? route : "home") as keyof typeof TITLES;
@@ -221,6 +231,7 @@ function render() {
 
   if (failure)
     return view.replaceChildren(state("alert", "Could not load", failure, button("Try again", { class: "btn primary", onclick: () => (app ? load() : location.reload()) }, "refresh")));
+  if (app && !app.user) return view.replaceChildren(welcome());
   if (!ideas) return view.replaceChildren(skeleton());
   const screen =
     page === "home" ? homeScreen(ideas)
@@ -258,20 +269,25 @@ function applySafeArea(area: { top: number; right: number; bottom: number; left:
     document.documentElement.style.setProperty(`--launch-${side}`, `${Number(area[side]) || 0}px`);
 }
 
+/** At the start, after signing in, and when the session ends. */
+async function welcomed() {
+  $("subtitle").textContent = app.user?.nickname ?? "Not signed in";
+  if (app.user) return load();
+  ideas = null;
+  failure = "";
+  render();
+}
+
 applyTheme("system");
 setUpChrome();
 render();
 try {
-  const connected = await connect();
-  // Null means the browser is leaving for the sign-in page.
-  if (connected) {
-    app = connected;
-    const launched = await launch();
-    if (launched) applySafeArea(launched.safeArea);
-    applyTheme("system");
-    $("subtitle").textContent = app.user.nickname;
-    await load();
-  }
+  app = await open({ resume: true });
+  const launched = await launch();
+  if (launched) applySafeArea(launched.safeArea);
+  applyTheme("system");
+  app.onUser(() => void welcomed());
+  await welcomed();
 } catch (error) {
   $("subtitle").textContent = "Not signed in";
   failure = (error as Error).message;
