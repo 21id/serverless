@@ -8,6 +8,8 @@ Full guide: [docs.21id.uz](https://docs.21id.uz/en/cli-sdk/sdk).
 ## Browser: `@21id/app/client`
 
 ```ts
+open<U>(options?: { scope?: string; resume?: boolean }): Promise<App<U>>
+// App<U>: visitor: { id }, user: U | null, signIn({ reason? }), signOut(), fetch(path, init?), onUser((user) => void)
 connect<U>(options?: { scope?: string }): Promise<{ user: U; fetch(path: string, init?: RequestInit): Promise<Response> } | null>
 launch(options?: { timeout?: number }): Promise<{ data: string; theme: "light" | "dark"; lang: string; safeArea } | null>
 theme(): "light" | "dark"
@@ -18,7 +20,25 @@ onBack(handler: () => void): { setCanGoBack(canGoBack: boolean): void; destroy()
 signIn(options: { clientId: string; redirectUri?: string; scope?: string; prompt?: "consent"; issuer?: string; fetch? }): Promise<{ accessToken: string; idToken?: string; scope: string } | null>
 ```
 
-On a direct visit `connect()` keeps the app session of the tab in `sessionStorage` until it expires (12 hours at most), so a reload needs no sign-in. It ends when the student signs out of 21ID or removes the app.
+### Open without sign-in
+
+```ts
+const app = await open({ resume: true });
+render(app.user); // null for a visitor
+button.onclick = async () => {
+  sessionStorage.setItem("draft", input.value); // signIn() may leave the page
+  if (await app.signIn({ reason: "Your name goes on the note" })) await send();
+};
+```
+
+- `open()` never shows a consent screen and never leaves the page; only `signIn()` does. `resume: true` signs in a student who has already agreed to the app's permissions, showing nothing.
+- `signIn()` resolves to null when the student declines, or when the page is leaving for sign-in on a direct visit. After the return `open()` has the student in `app.user`.
+- `app.fetch` sends the session when there is one and `x-21id-visitor` always. Let public routes answer without a session.
+- `app.visitor.id` is random, per app and browser. It is not the account and anyone can send any value.
+- On today's platform the student is signed in as soon as the app opens inside 21ID, and `visitor(request)` on the server is null: the platform does not pass the header on yet. Opening as a visitor inside 21ID is coming soon. `21id dev` plays both: tick "New 21ID" on its page.
+- `connect()` is unchanged: use it when the whole app needs the student.
+
+On a direct visit `connect()` and `open()` keeps the app session of the tab in `sessionStorage` until it expires (12 hours at most), so a reload needs no sign-in. It ends when the student signs out of 21ID or removes the app.
 
 21ID remembers for up to 30 days what the student allowed, including permissions they left off. A button that turns one on must pass `prompt: "consent"` to `signIn`.
 
@@ -36,7 +56,8 @@ connectWidget<T>(): Promise<Widget<T>>
 
 ```ts
 handleSession(request: Request): Promise<Response | null>   // answers /api/21id/session; call first
-session(request: Request): Promise<{ token: string; user: User } | null>
+session(request: Request): Promise<{ token: string; user: User } | null>   // null for a visitor
+visitor(request: Request): string | null   // the anonymous id of open().fetch; never proof of anything
 verifyLaunch(data: string, options?: { appId?; issuer?; keysUrl?; keys?; now?; fetch? }): Promise<LaunchClaims>   // throws LaunchError
 
 db.query<T>(sql: string, params?: SqlValue[]): Promise<{ rows: T[]; changes: number; lastInsertRowid: number }>
@@ -48,8 +69,8 @@ kv.set(key: string, value: unknown, options?: { ttl?: number }): Promise<void>  
 kv.delete(key: string): Promise<void>
 kv.list(options?: { prefix?: string; limit?: number; after?: string }): Promise<{ keys: string[]; cursor: string | null }>
 
-api21<T>(method: Api21Method, session: Session, params?: object): Promise<T>
-school21<T>(method: School21OwnMethod, session: Session, params?: object): Promise<T>
+api21<T>(method: Api21Method, session: Session | null, params?: object): Promise<T>   // null: Api21Error unauthenticated (401)
+school21<T>(method: School21OwnMethod, session: Session | null, params?: object): Promise<T>
 school21<T>(method: School21AllMethod, session: Session | null, params?: object): Promise<T>   // needs school:students:read
 
 secrets.get(name: string): string | undefined
@@ -72,6 +93,6 @@ log.info(...args) / log.warn(...args) / log.error(...args)   // shown by `21id l
 - Parameter and result types: `MessageSend`, `MessageSent`, `Moderated*`, `XpHistory`, `ProjectGraph`, `Logtime`, `Feedback`.
 - `School21AllMethod`: `campuses`, `campusStudents`, `student`, `studentProjects`, `studentPoints`,
   `studentXpHistory`, `studentCoalition`, `projects.graph`, `project`.
-- Failed runtime calls throw `RpcError` with `code`, `message`, `status` and `retryAfter`.
+- Failed runtime calls throw `RpcError` with `code`, `message`, `status` and `retryAfter`. Calling own data for a visitor throws `Api21Error`, a kind of `RpcError`, without a runtime call.
 - `db`, `kv`, `api21`, `school21` and the session functions need the runtime of `21id dev` or of
   21ID hosting; `verifyLaunch` works on any server.

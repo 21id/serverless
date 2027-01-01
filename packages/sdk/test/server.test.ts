@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
-import { api21, db, handleSession, kv, log, RpcError, school21, secrets, SESSION_PATH, session, verifyLaunch } from "../src/server.ts";
+import { api21, Api21Error, db, handleSession, kv, log, RpcError, school21, secrets, SESSION_PATH, session, verifyLaunch, visitor } from "../src/server.ts";
 
 // A stand-in for the runtime: it records each call and answers what the test queued.
 let calls: { method: string; params: any; auth: string | null }[] = [];
@@ -178,5 +178,23 @@ describe("launch keys", () => {
     expect(await verify("https://keys.test/down", () => new Response("no", { status: 500 }))).toBe("keys_unavailable");
     expect(await verify("https://keys.test/empty", () => Response.json({}))).toBe("keys_unavailable");
     expect(await verify("https://keys.test/empty", () => Response.json({ keys: [] }))).toBe("unknown_key");
+  });
+});
+
+describe("visitors", () => {
+  test("own data without a session is refused as unauthenticated, without a runtime call", async () => {
+    for (const refused of [api21("me", null), school21("profile", null)]) {
+      await expect(refused).rejects.toBeInstanceOf(Api21Error);
+      await refused.catch((error) => expect(error).toMatchObject({ status: 401, code: "unauthenticated" }));
+    }
+    expect(calls).toEqual([]);
+    await school21("campuses", null);
+    expect(calls).toHaveLength(1);
+  });
+
+  test("the visitor id is a UUID or nothing", () => {
+    const from = (id?: string) => visitor(new Request("https://a.21app.uz/api/x", { headers: id ? { "x-21id-visitor": id } : {} }));
+    expect(from("3F2504E0-4F89-41D3-9A0C-0305E82C3301")).toBe("3f2504e0-4f89-41d3-9a0c-0305e82c3301");
+    for (const bad of [undefined, "ada", "3f2504e0-4f89-41d3-9a0c-0305e82c3301x", "'; DROP TABLE x; --"]) expect(from(bad)).toBeNull();
   });
 });
