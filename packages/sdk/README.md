@@ -43,6 +43,9 @@ db.query<T>(sql: string, params?: SqlValue[]): Promise<{ rows: T[]; changes: num
 db.batch<T>(statements: { sql: string; params?: SqlValue[] }[]): Promise<QueryResult<T>[]>   // one transaction
 db.migrate(migrations: { id: string; sql: string | string[] }[]): Promise<{ applied: string[] }>
 
+ai(me: Session | null): { baseURL: string; apiKey: string; chat(request: AiRequest): Promise<AiAnswer> }   // needs ai:use
+// chat({ stream: true, ... }) resolves to an async generator of AiChunk
+
 kv.get<T>(key: string): Promise<T | null>
 kv.set(key: string, value: unknown, options?: { ttl?: number }): Promise<void>   // ttl in seconds
 kv.delete(key: string): Promise<void>

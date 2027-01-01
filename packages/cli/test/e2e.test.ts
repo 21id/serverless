@@ -133,7 +133,7 @@ describe("init, build, deploy, open, write", () => {
 
     // The rest of the CLI speaks the same deploy API.
     expect((await cli("deploy")).version).toBe(2);
-    expect(await cli("rollback")).toEqual({ version: 1 });
+    expect(await cli("rollback")).toMatchObject({ version: 1 });
     await cli("secrets", "set", "API_KEY", "placeholder");
     expect((await cli("secrets", "list")).map((s: any) => s.name)).toEqual(["API_KEY"]);
     await cli("secrets", "rm", "API_KEY");

@@ -1,5 +1,6 @@
 import { join, resolve, sep } from "node:path";
 import { parseWidgets, type Widget } from "@21id/host/widgets";
+import { parseCompatibility } from "@21id/host/compatibility";
 import { CliError } from "./context.ts";
 
 export const CONFIG_FILE = "21id.json";
@@ -11,6 +12,9 @@ export interface Schedule {
 export interface ProjectConfig {
   appId?: string;
   slug: string;
+  /** Changes of the platform up to this date apply; without it the app keeps the behaviour of 2026-12-31. */
+  compatibility_date?: string;
+  compatibility_flags?: string[];
   public: string;
   server?: string;
   build?: string;
@@ -51,6 +55,11 @@ export async function loadProject(dir: string): Promise<Project> {
   for (const schedule of config.schedules ?? [])
     if (!schedule.cron || !schedule.path?.startsWith("/api/")) throw invalid(`every schedule needs "cron" and a "path" under /api/`);
   if (config.schedules?.length && !config.server) throw invalid("schedules need a server");
+  try {
+    parseCompatibility(config);
+  } catch (error) {
+    throw new CliError("invalid_config", `${CONFIG_FILE}: ${(error as Error).message}`, "A newer date may need a newer CLI");
+  }
   if (config.widgets) {
     try {
       config.widgets = parseWidgets(config);

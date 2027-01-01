@@ -28,6 +28,7 @@ Project
   dev                   Run locally with a fake student (--port, default 4321)
   build                 Build into .21id/out (--update-lock)
   deploy                Build and publish, with the source (--update-lock)
+  versions              List the kept versions: date, compatibility date, who deployed
   rollback [version]    Go back to an earlier version
   logs                  Server logs (--follow)
   api-logs              21ID and School 21 calls made by the app
@@ -93,6 +94,16 @@ interface App {
   name: string;
   status: string;
   mini?: { source: string; url?: string; slug?: string; status: string } | null;
+}
+
+interface Release {
+  version: number;
+  created_at: string;
+  active: boolean;
+  by: string;
+  by_name?: string | null;
+  compatibility_date?: string;
+  compatibility_flags?: string[];
 }
 
 const json = (body: unknown): RequestInit => ({
@@ -207,10 +218,21 @@ async function command(context: Context, name: string, args: string[], flags: Fl
       else if (version.widgets?.length) lines.push(`Widgets: ${version.widgets.join(", ")}. New or changed ones need a review: submit them in 21ID.`);
       return { data: version, text: lines.join("\n"), done: true };
     }
+    case "versions": {
+      context.progress("Loading versions");
+      const { items } = await call<{ items: Release[] }>(context, await deployUrl("deployments"));
+      return {
+        data: items,
+        text: table(
+          items.map((v) => [v.active ? "*" : "", v.version, new Date(v.created_at).toISOString(), [v.compatibility_date ?? "-", ...(v.compatibility_flags ?? [])].join(" "), printable(v.by_name ?? v.by)]),
+          "Nothing is deployed yet.",
+        ),
+      };
+    }
     case "rollback": {
       context.progress("Rolling back");
       const done = await call(context, await deployUrl("rollback"), json({ version: args[0] && asVersion(args[0]) }));
-      return { data: done, text: `Now serving version ${done.version}`, done: true };
+      return { data: done, text: `Now serving version ${done.version}${done.compatibility_date ? ` (compatibility date ${done.compatibility_date})` : ""}`, done: true };
     }
     case "logs": {
       const url = await deployUrl("logs");

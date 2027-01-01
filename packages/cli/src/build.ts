@@ -205,6 +205,8 @@ export async function build(context: Context, project: Project, options: { updat
 
   const manifest = {
     appId: config.appId,
+    compatibility_date: config.compatibility_date,
+    compatibility_flags: config.compatibility_flags,
     schedules: config.schedules,
     widgets: widgets.length ? widgets.map((widget) => ({ ...widget, entry: basename(widget.entry) })) : undefined,
   };

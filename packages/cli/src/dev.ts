@@ -8,6 +8,7 @@ import { COMPILED } from "./assets.ts";
 import { build } from "./build.ts";
 import { CliError, type Context } from "./context.ts";
 import type { Project } from "./project.ts";
+import { fakeAi } from "./fake-ai.ts";
 import { fakeCall, student } from "./fakes.ts";
 
 /** Local data is kept under one id, so linking the project later keeps it. */
@@ -177,6 +178,11 @@ export async function startDev(
     async fetch(request) {
       const { pathname } = new URL(request.url);
       if (pathname === "/keys") return Response.json({ keys: [jwk] });
+      const ai = /^\/ai\/(chat\/completions|models)$/.exec(pathname)?.[1];
+      if (ai) {
+        const [own, session = ""] = (request.headers.get("authorization") ?? "").replace(/^Bearer /, "").split(".");
+        return fakeAi(request, ai, own === rpcToken && sessions.has(session), scopes.includes("ai:use"));
+      }
       if (pathname !== "/rpc" || request.headers.get("authorization") !== `Bearer ${rpcToken}`)
         return new Response(null, { status: 404 });
       try {
@@ -207,6 +213,7 @@ export async function startDev(
         TWENTYONE_APP_ID: appId,
         TWENTYONE_RPC_URL: `${internalUrl}/rpc`,
         TWENTYONE_RPC_TOKEN: rpcToken,
+        TWENTYONE_AI_URL: `${internalUrl}/ai`,
         TWENTYONE_LAUNCH_KEYS_URL: `${internalUrl}/keys`,
       },
       stdout: "inherit",

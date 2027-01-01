@@ -1,5 +1,6 @@
 import { describe, expect, spyOn, test } from "bun:test";
 import { defaultContext } from "../src/context.ts";
+import { fakeAi } from "../src/fake-ai.ts";
 import { fakeCall, student } from "../src/fakes.ts";
 
 const SCOPES = ["school:read", "school:students:read", "contacts:read", "communities:read", "card:read", "directory:read", "messages:send", "messages:moderated", "school:logtime:read", "school:feedback:read"];
@@ -79,4 +80,29 @@ test("the real context opens the browser with the system's opener and survives i
   } finally {
     spawn.mockRestore();
   }
+});
+
+describe("the AI of 21id dev", () => {
+  const ask = (body: object, signedIn = true, allowed = true) =>
+    fakeAi(new Request("http://x/ai/chat/completions", { method: "POST", body: JSON.stringify({ model: "21id-fast", messages: [{ role: "user", content: "Hi" }], ...body }) }), "chat/completions", signedIn, allowed);
+  const code = async (response: Response) => [response.status, ((await response.json()) as any).error.code];
+
+  test("refuses what the platform refuses", async () => {
+    expect(await code(await ask({}, false))).toEqual([401, "invalid_session"]);
+    expect(await code(await ask({}, true, false))).toEqual([403, "insufficient_scope"]);
+    expect(await code(await ask({ top_p: 1 }))).toEqual([400, "unsupported_parameter"]);
+    expect(await code(await ask({ model: "other" }))).toEqual([403, "model_not_allowed"]);
+  });
+
+  test("answers in every shape", async () => {
+    const schema = { type: "object", properties: { ok: { type: "boolean" }, kind: { enum: ["a", "b"] }, list: { type: "array", items: { type: "integer" } } } };
+    const json = (await (await ask({ response_format: { type: "json_schema", json_schema: { schema } } })).json()) as any;
+    expect(JSON.parse(json.choices[0].message.content)).toEqual({ ok: true, kind: "a", list: [1] });
+    const tool = { type: "function", function: { name: "weather", parameters: { type: "object", properties: { city: { type: "string" } } } } };
+    const called = (await (await ask({ tools: [tool], tool_choice: "required" })).json()) as any;
+    expect(called.choices[0]).toMatchObject({ finish_reason: "tool_calls", message: { tool_calls: [{ function: { name: "weather", arguments: '{"city":"example"}' } }] } });
+    const stream = await (await ask({ stream: true })).text();
+    expect(stream).toContain("made-up");
+    expect(stream).toEndWith("data: [DONE]\n\n");
+  });
 });

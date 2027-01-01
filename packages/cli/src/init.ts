@@ -1,5 +1,6 @@
 import { readdir } from "node:fs/promises";
 import { basename, join } from "node:path";
+import { NEWEST_DATE } from "@21id/host/compatibility";
 import { sdkFiles, starterFiles } from "./assets.ts";
 import { CliError } from "./context.ts";
 import { CONFIG_FILE, SLUG } from "./project.ts";
@@ -92,7 +93,7 @@ export async function init(dir: string, options: { slug?: string; appId?: string
     throw new CliError("unknown_template", `Unknown template "${options.template}"`, "Use --template starter, or no --template");
   const slug = options.slug ?? toSlug(basename(dir));
   if (!SLUG.test(slug)) throw new CliError("invalid_slug", "The slug must be 3-40 lowercase letters, digits or hyphens");
-  const config = { appId: options.appId, slug, public: "public", server: "src/server.ts", scopes: [] };
+  const config = { appId: options.appId, slug, compatibility_date: NEWEST_DATE, public: "public", server: "src/server.ts", scopes: [] };
   const files: Record<string, string> = {
     [CONFIG_FILE]: JSON.stringify(config, null, 2) + "\n",
     "package.json":
