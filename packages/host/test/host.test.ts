@@ -400,8 +400,6 @@ test("an owner reads the source and public files of a version, and nothing else"
     expect([path, answer.split("\r\n")[0]]).toEqual([path, "HTTP/1.1 404 Not Found"]);
   }
   expect((await manage(APP_A, `deployments/${next.version}/files/source/%zz`)).status).toBe(404);
-  const both = await Promise.all([at(next.version, "archive"), at(next.version, "archive")]);
-  expect(both.map((r) => r.status).sort()).toEqual([200, 503]);
 });
 
 test("only the docs studio's pages may read the deploy API from a browser", async () => {
@@ -564,6 +562,17 @@ test("requests held open are capped for each app and for all together", async ()
   expect([over.status, over.headers.get("retry-after")]).toEqual([503, "1"]);
   expect((await Promise.all([...first, ...second])).every((r) => r.status === 200)).toBe(true);
   expect((await ask(2, "/api/x")).status).toBe(200);
+}, 15_000);
+
+test("one archive is prepared at a time", async () => {
+  clock += 60_000;
+  const [app] = await addApps("big", ["e"]);
+  // Noise does not compress away, so preparing the download outlasts the arrival of the second request.
+  const noise = Array.from({ length: 60_000 }, () => crypto.randomUUID()).join("");
+  const version = ((await (await deploy(app!.id, bundle(app!.id, undefined, {}, [["public/noise.txt", noise]]), "admin")).json()) as any).version;
+  const ask = () => manage(app!.id, `deployments/${version}/archive`, {}, "admin");
+  const both = await Promise.all([ask(), ask()]);
+  expect(both.map((r) => r.status).sort()).toEqual([200, 503]);
 }, 15_000);
 
 test("a nearly full database is reported to web-app once a day, and again if the report failed", async () => {
