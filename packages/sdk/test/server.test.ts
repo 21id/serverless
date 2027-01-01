@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
-import { api21, Api21Error, db, files, handleSession, kv, log, RpcError, school21, secrets, SESSION_PATH, session, verifyLaunch, visitor } from "../src/server.ts";
+import { api21, Api21Error, db, files, handleSession, kv, log, RpcError, school21, secrets, SESSION_PATH, session, verifyLaunch, visitor, mail, screens } from "../src/server.ts";
 
 // A stand-in for the runtime: it records each call and answers what the test queued.
 let calls: { method: string; params: any; auth: string | null }[] = [];
@@ -250,5 +250,43 @@ describe("files", () => {
     } finally {
       await storage.stop(true);
     }
+  });
+});
+
+describe("mail and screens", () => {
+  test("an invitation carries the student's session, a schedule none", async () => {
+    answer = () => Response.json({ result: { status: "queued" } });
+    const invite = {
+      to: { email: "guest@example.org" },
+      event: "e1",
+      title: "Review",
+      starts_at: new Date("2027-01-05T09:00:00Z"),
+      ends_at: "2027-01-05T15:00:00+05:00",
+    };
+    expect(await mail.invite({ ...invite, kind: "invited" }, { session: { token: "21mini_a", user: { sub: "s", nickname: "n" } } })).toEqual({ status: "queued" });
+    await mail.invite({ ...invite, kind: "reminder" });
+    const params = { ...invite, starts_at: "2027-01-05T09:00:00.000Z" };
+    expect(calls.map((c) => c.params)).toEqual([
+      { api: "mail", method: "invite", params: { ...params, kind: "invited" }, session: "21mini_a" },
+      { api: "mail", method: "invite", params: { ...params, kind: "reminder" }, session: null },
+    ]);
+  });
+
+  test("a refusal says which limit was reached", async () => {
+    answer = () => Response.json({ error: { code: "rate_limited", message: "m", retry_after: 86400, limit: "student" } }, { status: 429 });
+    await expect(mail.invite({ to: { nickname: "friend" }, event: "e", kind: "changed", title: "t", starts_at: "x", ends_at: "y" })).rejects.toMatchObject({
+      code: "rate_limited",
+      status: 429,
+      retryAfter: 86400,
+      limit: "student",
+    });
+  });
+
+  test("the sign-in code of a screen's QR never leaves the app", async () => {
+    answer = () => Response.json({ result: { screen: {} } });
+    const secret = "s".repeat(43);
+    for (const text of [`https://app.21id.uz/terminal-login#${secret}.K7QM3XRA`, ` ${secret}.K7QM3XRA\n`, "k7qm-3xra"]) await screens.redeem(text);
+    expect(calls.map((c) => c.params.params.code)).toEqual(["K7QM3XRA", "K7QM3XRA", "k7qm-3xra"]);
+    expect(JSON.stringify(calls)).not.toContain(secret);
   });
 });

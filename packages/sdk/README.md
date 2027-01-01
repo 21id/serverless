@@ -87,6 +87,9 @@ log.info(...args) / log.warn(...args) / log.error(...args)   // shown by `21id l
   `messages:moderated`; every message is approved by an administrator before delivery). `moderated.submit` also answers
   `sender_paused` (403) and, after repeated `audience_empty`, `rate_limited` (429). `moderated.mine`
   leaves `recipients` and `delivered` out for a single-student audience.
+- `mail.invite({ to, event, kind, title, starts_at, ends_at, place?, url?, language? }, { session })`: an
+  invitation, change, cancellation or reminder by e-mail with a calendar entry, when an administrator allowed it.
+- `screens.redeem(text)`: a guest without an account proves to stand at a 21ID screen of your device app.
 - `messages.send` and `moderated.submit` take an optional `image` (base64 JPEG, PNG or WebP). `messages.send`
   then needs the admin-granted `messages:images` too.
 - The session `user` has `account_type` (`adm` or `sup`) for 21ID staff; it is absent or null for students

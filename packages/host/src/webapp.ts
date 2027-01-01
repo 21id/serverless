@@ -53,11 +53,12 @@ export function webAppClient(webApp: WebApp, token: string) {
     // Our own runtime token being refused is our fault, not the caller's.
     const status = response.status >= 400 && response.status < 500 ? response.status : 502;
     const retry = problem?.retry_after;
+    const limit = problem?.limit;
     throw new RpcError(
       status,
       typeof problem?.code === "string" ? problem.code : "upstream_error",
       typeof problem?.message === "string" ? problem.message : typeof problem?.detail === "string" ? problem.detail : "21ID refused the request",
-      typeof retry === "number" ? { retry_after: retry } : {},
+      { ...(typeof retry === "number" && { retry_after: retry }), ...(typeof limit === "string" && { limit }) },
     );
   }
   return {

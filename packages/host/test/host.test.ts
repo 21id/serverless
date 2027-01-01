@@ -97,7 +97,7 @@ beforeAll(async () => {
           if (body.access_token === "expired") return Response.json({ detail: { code: "invalid_token", message: "Sign in" } }, { status: 401 });
           return Response.json({ allowed: body.access_token === "owner-" + body.app_id || body.access_token === "admin", user_id: "u1" });
         }
-        if (path === "/call") return Response.json({ code: "school21_limited", detail: "Limit", retry_after: 3 }, { status: 429 });
+        if (path === "/call") return Response.json({ code: "school21_limited", detail: "Limit", retry_after: 3, limit: "app" }, { status: 429 });
         return Response.json({ session: "21mini_x", app: body.app_id });
       },
     },
@@ -222,7 +222,7 @@ test("a container reaches only its own app, with only its own token", async () =
     expect((await fetch(host.internalUrl + path, { method: path === "/rpc" ? "POST" : "GET" })).status).toBe(401);
   }
   const limited = await rpc(0, "call", { api: "school21", method: "profile", params: {}, session: "s", app_id: APP_B });
-  expect(limited.error).toEqual({ code: "school21_limited", message: "Limit", retry_after: 3 });
+  expect(limited.error).toEqual({ code: "school21_limited", message: "Limit", retry_after: 3, limit: "app" });
   expect(calls.findLast((c) => c.path === "/call")!.body.app_id).toBe(APP_A);
   const stale = tokens.get(APP_B)!;
   expect((await manage(APP_B, "secrets/KEY", { method: "DELETE" })).status).toBe(404);

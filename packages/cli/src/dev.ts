@@ -11,7 +11,8 @@ import { CliError, type Context } from "./context.ts";
 import type { Project } from "./project.ts";
 import { fakeAi, serverOnly } from "./fake-ai.ts";
 import { fakeFiles } from "./fake-files.ts";
-import { fakeCall, student } from "./fakes.ts";
+import { fakeMail } from "./fake-mail.ts";
+import { fakeCall, fakeRedeem, student } from "./fakes.ts";
 
 /** Local data is kept under one id, so linking the project later keeps it. */
 const DEV_APP_ID = "00000000-0000-0000-0000-000000000000";
@@ -170,6 +171,7 @@ export async function startDev(
   const usedLaunches = new Set<string>();
   const listeners = new Set<ReadableStreamDefaultController>();
   const files = await fakeFiles(join(dir, ".21id", "dev", "files"));
+  const mail = fakeMail((line) => context.err(line));
 
   async function launchData(): Promise<string> {
     const now = Math.floor(Date.now() / 1000);
@@ -193,8 +195,10 @@ export async function startDev(
     }
     // No sign-in here: files are for the app's server only.
     if (method === "call" && params.api === "files") return files.call(params.method, params.params ?? {});
+    if (method === "call" && params.api === "screens" && params.method === "redeem") return fakeRedeem(params.params?.code);
     if (method === "call") {
       if (params.session !== null && !sessions.has(params.session)) throw new CliError("invalid_session", "Sign in again");
+      if (params.api === "mail" && params.method === "invite") return mail(params.params ?? {}, params.session !== null);
       return fakeCall(params.api, params.method, params.session !== null, scopes, params.params ?? {});
     }
     throw new CliError("unknown_method", `Unknown runtime method ${method}`);
@@ -219,7 +223,7 @@ export async function startDev(
         return Response.json({ result: await rpc(method, params ?? {}) });
       } catch (error: any) {
         const status = typeof error?.status === "number" ? error.status : 400;
-        return Response.json({ error: { code: error?.code ?? "failed", message: error?.message } }, { status });
+        return Response.json({ error: { code: error?.code ?? "failed", message: error?.message, retry_after: error?.retry_after, limit: error?.limit } }, { status });
       }
     },
   });
