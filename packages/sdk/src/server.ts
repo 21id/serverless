@@ -142,6 +142,15 @@ export class RpcError extends Error {
   }
 }
 
+/** A 21ID data call that cannot be made: `unauthenticated` (401) means the visitor has not signed in. */
+export class Api21Error extends RpcError {
+  constructor(code: string, message: string, status: number, retryAfter?: number) {
+    super(code, message, status, retryAfter);
+    this.name = "Api21Error";
+  }
+}
+const unauthenticated = () => Promise.reject(new Api21Error("unauthenticated", "Sign in first", 401));
+
 async function rpc<T>(method: string, params: unknown): Promise<T> {
   const url = env("TWENTYONE_RPC_URL");
   const token = env("TWENTYONE_RPC_TOKEN");
@@ -457,21 +466,34 @@ export interface Feedback {
   averageVerifierFriendliness: number | null;
 }
 
-/** 21ID data of the signed-in student. */
-export const api21 = <T = any>(method: Api21Method, session: Session, params: object = {}) =>
-  call<T>("21id", method, params, session);
+const OWN_METHODS = new Set<string>(["profile", "projects", "points", "xpHistory", "skills", "coalition", "badges", "logtime", "feedback"] satisfies School21OwnMethod[]);
+
+/** 21ID data of the signed-in student. A visitor (`null`) is refused as `unauthenticated`, without a call. */
+export const api21 = <T = any>(method: Api21Method, session: Session | null, params: object = {}): Promise<T> =>
+  session ? call<T>("21id", method, params, session) : unauthenticated();
 
 /** School 21 data. Without a session only the all-students methods work. */
-export function school21<T = any>(method: School21OwnMethod, session: Session, params?: object): Promise<T>;
+export function school21<T = any>(method: School21OwnMethod, session: Session | null, params?: object): Promise<T>;
 export function school21<T = any>(method: School21AllMethod, session: Session | null, params?: object): Promise<T>;
 export function school21<T = any>(method: string, session: Session | null, params: object = {}): Promise<T> {
-  return call<T>("school21", method, params, session);
+  return !session && OWN_METHODS.has(method) ? unauthenticated() : call<T>("school21", method, params, session);
 }
 
 const bearer = (request: Request) => {
   const token = request.headers.get("authorization")?.replace(/^Bearer /, "");
   return token?.startsWith(SESSION_PREFIX) ? token : null;
 };
+
+const VISITOR = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+/**
+ * The anonymous id `open().fetch` sends, per app and browser; null without one. The browser chooses
+ * it: use it for drafts or counting, never as proof of anything.
+ */
+export function visitor(request: Request): string | null {
+  const id = request.headers.get("x-21id-visitor");
+  return id && VISITOR.test(id) ? id.toLowerCase() : null;
+}
 
 /** The signed-in student of a request, or null. Checked with 21ID, so revocation applies at once. */
 export async function session(request: Request): Promise<Session | null> {
