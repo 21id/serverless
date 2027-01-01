@@ -1,4 +1,6 @@
 /** Server side of a 21ID mini-app. Works on 21ID hosting; `verifyLaunch` works anywhere. */
+import { sendUpload, type FileInfo, type FileUsage, type StartedUpload } from "./files.ts";
+export type { FileInfo, FileUsage, StartedUpload };
 
 const ISSUER = "https://app.21id.uz";
 const KEYS_URL = `${ISSUER}/.well-known/21id-launch-keys.json`;
@@ -91,10 +93,10 @@ function decodeJson(part: string): any {
   return JSON.parse(new TextDecoder().decode(decode(part)));
 }
 
-/** Checks signature, issuer, audience and lifetime of launch data. Throws `LaunchError`. */
-export async function verifyLaunch(data: string, options: VerifyOptions = {}): Promise<LaunchClaims> {
+/** Signature, type, issuer, audience and lifetime of a token signed by 21ID. */
+async function verifySigned(data: string, type: string, options: VerifyOptions): Promise<any> {
   const appId = options.appId ?? env("TWENTYONE_APP_ID");
-  if (!appId) throw new Error("verifyLaunch needs `appId`");
+  if (!appId) throw new Error("Verifying needs `appId`");
   let header: any, claims: any, signature: Uint8Array<ArrayBuffer>, signed: Uint8Array<ArrayBuffer>;
   try {
     const parts = data.split(".");
@@ -106,7 +108,7 @@ export async function verifyLaunch(data: string, options: VerifyOptions = {}): P
   } catch {
     throw new LaunchError("malformed");
   }
-  if (header?.alg !== "EdDSA" || header.typ !== "21id-launch+jwt" || typeof header.kid !== "string")
+  if (header?.alg !== "EdDSA" || header.typ !== type || typeof header.kid !== "string")
     throw new LaunchError("bad_header");
 
   const url = options.keysUrl ?? env("TWENTYONE_LAUNCH_KEYS_URL") ?? KEYS_URL;
@@ -127,7 +129,29 @@ export async function verifyLaunch(data: string, options: VerifyOptions = {}): P
   if (claims.aud !== appId) throw new LaunchError("wrong_audience");
   if (typeof claims.exp !== "number" || now >= claims.exp + SKEW) throw new LaunchError("expired");
   if (typeof claims.iat !== "number" || claims.iat > now + SKEW) throw new LaunchError("not_yet_valid");
-  return claims as LaunchClaims;
+  return claims;
+}
+
+/** Checks signature, issuer, audience and lifetime of launch data. Throws `LaunchError`. */
+export const verifyLaunch = (data: string, options: VerifyOptions = {}): Promise<LaunchClaims> => verifySigned(data, "21id-launch+jwt", options);
+
+/**
+ * The screen a request comes from, or null when it does not come from one. Only 21ID can make the
+ * header, for your app and for this very body: a browser, another app or a replay gets null.
+ */
+export async function device(request: Request, options: VerifyOptions = {}): Promise<Device | null> {
+  const token = request.headers.get("x-21id-device");
+  if (!token) return null;
+  try {
+    const claims = await verifySigned(token, "21id-device+jwt", options);
+    const body = await request.clone().arrayBuffer();
+    const digest = new Uint8Array(await crypto.subtle.digest("SHA-256", body));
+    const signed = decode(String(claims.body));
+    return signed.length === digest.length && signed.every((byte, i) => byte === digest[i]) ? (claims.device as Device) : null;
+  } catch (error) {
+    if (error instanceof LaunchError && error.code !== "keys_unavailable") return null;
+    throw error;
+  }
 }
 
 export class RpcError extends Error {
@@ -238,6 +262,19 @@ export interface User {
 export interface Session {
   token: string;
   user: User;
+  /** The 21ID screen this request comes from, when it does. */
+  device?: Device;
+}
+
+/** A 21ID screen, as 21ID signed it. A `User-Agent` proves nothing; this does. */
+export interface Device {
+  id: string;
+  kind: "panel-480" | "browser";
+  name: string;
+  campus: string | null;
+  location: string | null;
+  /** What an administrator set for your app on this screen, checked against your schema. */
+  config: Record<string, unknown>;
 }
 
 export type Api21Method =
@@ -274,8 +311,53 @@ export type School21AllMethod =
   | "projects.graph"
   | "project";
 
-const call = <T>(api: "21id" | "school21", method: string, params: object, session: Session | null) =>
+const call = <T>(api: "21id" | "school21" | "files", method: string, params: object, session: Session | null) =>
   rpc<T>("call", { api, method, params, session: session?.token ?? null });
+
+/** Server-side `put` and `get` keep the whole file in memory. */
+const SMALL_FILE = 5 * 1024 * 1024;
+const filesCall = <T>(method: string, params: object) => call<T>("files", method, params, null);
+
+/**
+ * Private files of the app. Only your server can call this: decide yourself who may read or write,
+ * then hand the browser a short signed address.
+ */
+export const files = {
+  /** Reserves space and answers where to send the bytes. Pass `size` of the exact file. */
+  upload: (path: string, options: { type: string; size: number; sha256?: string; maxAge?: number; userId?: string }) =>
+    filesCall<StartedUpload>("upload", {
+      path,
+      type: options.type,
+      size: options.size,
+      ...(options.sha256 && { sha256: options.sha256 }),
+      ...(options.maxAge && { max_age: options.maxAge }),
+      ...(options.userId && { user_id: options.userId }),
+    }),
+  /** Checks the stored object and makes it visible under its path. */
+  complete: (uploadId: string) => filesCall<FileInfo>("complete", { upload_id: uploadId }),
+  /** A link for at most an hour. With `download` the browser saves the file instead of showing it. */
+  link: (path: string, options: { expires?: number; download?: string | boolean } = {}) =>
+    filesCall<{ url: string; expires_at: string }>("link", { path, ...options }),
+  list: (prefix = "", cursor?: string) => filesCall<{ items: FileInfo[]; next: string | null }>("list", { prefix, ...(cursor && { cursor }) }),
+  info: (path: string) => filesCall<FileInfo>("info", { path }),
+  remove: (path: string) => filesCall<{ removed: string }>("remove", { path }),
+  usage: () => filesCall<FileUsage>("usage", {}),
+  /** Stores a small file (up to 5 MB) from the server. */
+  async put(path: string, data: string | Uint8Array<ArrayBuffer> | ArrayBuffer | Blob, options: { type: string; userId?: string }): Promise<FileInfo> {
+    const blob = new Blob([data]);
+    if (blob.size > SMALL_FILE) throw new Error("files.put takes up to 5 MB; use files.upload and send from the browser");
+    const started = await files.upload(path, { ...options, size: blob.size });
+    await sendUpload(started, blob);
+    return files.complete(started.upload_id);
+  },
+  /** Reads a small file (up to 5 MB) on the server; counts as a download. */
+  async get(path: string): Promise<Uint8Array<ArrayBuffer>> {
+    if ((await files.info(path)).size > SMALL_FILE) throw new Error("files.get takes up to 5 MB; give the browser files.link instead");
+    const response = await fetch((await files.link(path)).url);
+    if (!response.ok) throw new Error(`Download failed (${response.status})`);
+    return new Uint8Array(await response.arrayBuffer());
+  },
+};
 
 /**
  * `messages.send`. An `image` needs the admin-granted `messages:images` scope, and the template
@@ -501,7 +583,8 @@ export async function session(request: Request): Promise<Session | null> {
   if (!token) return null;
   try {
     const user = await rpc<User>("call", { api: "21id", method: "me", params: {}, session: token });
-    return { token, user };
+    const screen = await device(request);
+    return screen ? { token, user, device: screen } : { token, user };
   } catch (error) {
     if (error instanceof RpcError && ["invalid_session", "consent_required"].includes(error.code)) return null;
     throw error;

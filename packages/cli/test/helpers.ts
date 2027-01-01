@@ -25,6 +25,8 @@ export function testContext(overrides: Partial<Context> & { fetch: FetchLike }) 
     openBrowser: () => {},
     readStdin: async () => "",
     interactive: true,
+    // Tests never touch the keychain of the computer they run on.
+    keychain: undefined,
     ...overrides,
   };
   return { context, out, err, home, env: context.env! };
@@ -36,6 +38,8 @@ export function fakeIssuer(polls: (string | null)[] = [null], grant: Record<stri
   let issued = 0;
   const handle = async (input: string | URL | Request, init?: RequestInit): Promise<Response | null> => {
     const url = new URL(input instanceof Request ? input.url : input);
+    // Naming the computer after a login is not what these tests are about.
+    if (url.pathname === "/api/me/reauth/cli/register") return new Response(null, { status: 204 });
     if (url.hostname !== "auth.21id.uz") return null;
     const form = new URLSearchParams(String(init?.body ?? ""));
     seen.push(form);

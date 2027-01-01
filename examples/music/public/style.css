@@ -1,0 +1,7 @@
+body { margin: 0; font: 15px system-ui; background: var(--bg, Canvas); color: var(--text, CanvasText); }
+main { display: grid; gap: 12px; max-width: 640px; margin: 0 auto; padding: 16px; }
+audio { width: 100%; }
+ul { list-style: none; margin: 0; padding: 0; }
+li { display: flex; gap: 8px; align-items: center; padding: 8px 0; border-bottom: 1px solid #8884; }
+li span { flex: 1; overflow-wrap: anywhere; }
+button, input { font: inherit; }

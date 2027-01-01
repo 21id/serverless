@@ -22,6 +22,8 @@ export interface ProjectConfig {
   scopes?: string[];
   /** Parts of the app for the 21ID main screen; `entry` is a page inside `public`. */
   widgets?: Widget[];
+  /** The app on 21ID screens, released with `21id device deploy`. */
+  device?: { entry: string; kinds: string[]; public?: boolean; config?: Record<string, unknown> };
 }
 export interface Project {
   dir: string;
@@ -67,6 +69,10 @@ export async function loadProject(dir: string): Promise<Project> {
       throw invalid((error as Error).message);
     }
   }
+  const { device } = config;
+  if (device !== undefined && !(typeof device?.entry === "string" && device.entry.startsWith("/api/") && Array.isArray(device.kinds) && device.kinds.length))
+    throw invalid(`"device" needs "entry" under /api/ and "kinds"`);
+  if (device && !config.server) throw invalid("a device app needs a server");
   return { dir: resolve(dir), config };
 }
 

@@ -10,6 +10,7 @@ import { build } from "./build.ts";
 import { CliError, type Context } from "./context.ts";
 import type { Project } from "./project.ts";
 import { fakeAi, serverOnly } from "./fake-ai.ts";
+import { fakeFiles } from "./fake-files.ts";
 import { fakeCall, student } from "./fakes.ts";
 
 /** Local data is kept under one id, so linking the project later keeps it. */
@@ -98,7 +99,7 @@ addEventListener("message", async (event) => {
     localStorage.setItem(agreed, "1");
     send({ type: "21id:signed-in", id, data: await launchData() });
   } else if (type === "21id:close") frame.remove();
-  else if (type === "21id:open-link" && /^https:/.test(url) && confirm("Open " + url + "?")) open(url, "_blank", "noopener,noreferrer");
+  else if (type === "21id:open-link" && /^(https:|http:\\/\\/127\\.0\\.0\\.1:)/.test(url) && confirm("Open " + url + "?")) open(url, "_blank", "noopener,noreferrer");
 });
 document.getElementById("close").onclick = () => frame.remove();
 new EventSource("/__dev/events").onmessage = (event) => {
@@ -168,6 +169,7 @@ export async function startDev(
   const sessions = new Set<string>();
   const usedLaunches = new Set<string>();
   const listeners = new Set<ReadableStreamDefaultController>();
+  const files = await fakeFiles(join(dir, ".21id", "dev", "files"));
 
   async function launchData(): Promise<string> {
     const now = Math.floor(Date.now() / 1000);
@@ -189,6 +191,8 @@ export async function startDev(
       sessions.add(session);
       return { session, expires_at: Math.floor(Date.now() / 1000) + 43200, user: student(scopes) };
     }
+    // No sign-in here: files are for the app's server only.
+    if (method === "call" && params.api === "files") return files.call(params.method, params.params ?? {});
     if (method === "call") {
       if (params.session !== null && !sessions.has(params.session)) throw new CliError("invalid_session", "Sign in again");
       return fakeCall(params.api, params.method, params.session !== null, scopes, params.params ?? {});
@@ -413,6 +417,7 @@ export async function startDev(
     portal.stop(true);
     app.stop(true);
     internal.stop(true);
+    files.stop();
     store.close();
     process.off("SIGINT", onSignal);
     process.off("SIGTERM", onSignal);

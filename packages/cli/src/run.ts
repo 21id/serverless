@@ -6,6 +6,7 @@ import { call, login, logout, origins, parseOrigin } from "./auth.ts";
 import { build, LIMITS, sourceFiles, type BuildResult } from "./build.ts";
 import { CliError, DEFAULT_ORIGINS, defaultContext, endpoints, type Context } from "./context.ts";
 import { startDev } from "./dev.ts";
+import { filesCommand } from "./files.ts";
 import { init } from "./init.ts";
 import { loadProject, requireAppId, saveConfig } from "./project.ts";
 import { tui } from "./tui.ts";
@@ -30,8 +31,12 @@ Project
   deploy                Build and publish, with the source (--update-lock)
   versions              List the kept versions: date, compatibility date, who deployed
   rollback [version]    Go back to an earlier version
+  device deploy         Submit the "device" block of 21id.json for review (--note)
+  device versions       Releases for 21ID screens and where they run
+  device rollback <n>   Move screens back to an approved release
   logs                  Server logs (--follow)
   api-logs              21ID and School 21 calls made by the app
+  files                 ls [prefix] | put <file> [path] | get <path> [file] | rm <path> | usage
   secrets               list | set <NAME> [value] | rm <NAME>
   domains               list | add <domain> | verify <domain> | rm <domain>
   open                  Open the app in the browser
@@ -58,12 +63,14 @@ const OPTIONS = {
   api: { type: "string" },
   deploy: { type: "string" },
   port: { type: "string" },
+  note: { type: "string" },
+  type: { type: "string" },
   follow: { type: "boolean", short: "f" },
   "no-open": { type: "boolean" },
   "update-lock": { type: "boolean" },
 } as const;
 
-type Flags = Partial<{ issuer: string; api: string; deploy: string; app: string; dir: string; slug: string; template: string; port: string; follow: boolean; "no-open": boolean; "update-lock": boolean }>;
+type Flags = Partial<{ issuer: string; api: string; deploy: string; app: string; dir: string; slug: string; template: string; port: string; note: string; type: string; follow: boolean; "no-open": boolean; "update-lock": boolean }>;
 
 /** A finished command: `data` for --json, `text` for people. */
 interface Result {
@@ -234,6 +241,30 @@ async function command(context: Context, name: string, args: string[], flags: Fl
       const done = await call(context, await deployUrl("rollback"), json({ version: args[0] && asVersion(args[0]) }));
       return { data: done, text: `Now serving version ${done.version}${done.compatibility_date ? ` (compatibility date ${done.compatibility_date})` : ""}`, done: true };
     }
+    case "device": {
+      const [action, version] = args;
+      const url = async (path: string) => `${api}/api/v1/apps/${encodeURIComponent(await appId())}/device/${path}`;
+      if (action === "deploy") {
+        const { config } = await project();
+        if (!config.device) throw new CliError("no_device", `21id.json has no "device" block`, "See the docs: Screens, Build a device app");
+        context.progress("Submitting");
+        const done = await call(context, await url("releases"), json({ ...config.device, note: flags.note ?? "" }));
+        return { data: done, text: `Device release ${done.number} waits for review. Deploy the code with \`21id deploy\`.`, done: true };
+      }
+      if (action === "versions") {
+        context.progress("Loading releases");
+        const data = await call(context, await url("releases"));
+        const rows = data.items.map((r: any) => [r.number, r.status, r.kinds.join(","), r.submitted_at, printable(r.reason || r.note || "")]);
+        const where = data.assigned.map((a: any) => `${printable(a.name)}: release ${a.release}`);
+        return { data, text: [table(rows, "No device releases yet."), ...where].join("\n") };
+      }
+      if (action === "rollback" && /^\d+$/.test(version ?? "")) {
+        context.progress("Rolling back");
+        const done = await call(context, await url("rollback"), json({ version: Number(version) }));
+        return { data: done, text: `${done.moved} assignment(s) now use release ${done.number}`, done: true };
+      }
+      throw new Usage("Use: 21id device deploy | versions | rollback <release>");
+    }
     case "logs": {
       const url = await deployUrl("logs");
       let after: number | undefined;
@@ -258,6 +289,8 @@ async function command(context: Context, name: string, args: string[], flags: Fl
         ),
       };
     }
+    case "files":
+      return filesCommand(context, args, `${api}/api/v1/apps/${encodeURIComponent(await appId())}/files`, flags.type);
     case "secrets":
       return secrets(context, args, deployUrl);
     case "domains":

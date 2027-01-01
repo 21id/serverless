@@ -238,3 +238,44 @@ describe("logout", () => {
     expect(t.err).toEqual([]);
   });
 });
+
+describe("a lasting login", () => {
+  test("a sign-in the server still finds too old is retried once, then reported, never looped", async () => {
+    let asked = 0;
+    const t = cli([null, null, null], () => (asked++, Response.json({ code: "recent_sign_in_required" }, { status: 428 })));
+    await run(["login"], t.context);
+    expect(await run(["apps"], t.context)).toBe(1);
+    expect(asked).toBe(2);
+  });
+
+  test("a secret is confirmed with one tap, not a new login", async () => {
+    let tapped = false;
+    const t = cli([null], (url) => {
+      if (url.pathname.endsWith("/telegram/start")) return Response.json({ id: "a".repeat(32), number: 42 });
+      if (url.pathname.endsWith("/telegram/status")) return (tapped = true), Response.json({ state: "approved" });
+      return tapped ? Response.json([]) : Response.json({ code: "confirmation_required", action: "secrets" }, { status: 428 });
+    });
+    await run(["login"], t.context);
+    expect(await run(["apps"], t.context)).toBe(0);
+    expect(t.err.join()).toContain("42");
+    expect(t.issuer.seen.filter((form) => form.get("scope"))).toHaveLength(1);
+  });
+
+  test("the refresh token goes to the keychain and leaves the file", async () => {
+    const stored = new Map<string, string>();
+    const t = cli([null]);
+    const context = {
+      ...t.context,
+      keychain: {
+        get: async (account: string) => stored.get(account) ?? null,
+        set: async (account: string, secret: string) => (stored.set(account, secret), true),
+        delete: async (account: string) => void stored.delete(account),
+      },
+    };
+    await run(["login"], context);
+    expect(await Bun.file(t.token).text()).not.toContain("rt1");
+    expect([...stored.values()]).toEqual(["rt1"]);
+    await run(["logout"], context);
+    expect(stored.size).toBe(0);
+  });
+});
