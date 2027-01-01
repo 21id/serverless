@@ -57,6 +57,29 @@ describe("21id dev with the hello example", () => {
   });
 });
 
+test("mail and guest codes reach the app's server as on the platform", async () => {
+  const project = testContext({ fetch: async () => new Response(null, { status: 500 }) });
+  const source = `import { mail, screens, RpcError } from "@21id/app/server";
+    const invite = { to: { email: "g@example.org" }, event: "e", kind: "invited", title: "T", starts_at: new Date(Date.now() + 1e7), ends_at: new Date(Date.now() + 2e7) };
+    export default { async fetch() {
+      const refused = await mail.invite(invite).catch((e) => e instanceof RpcError && [e.code, e.status]);
+      return Response.json([refused, await screens.redeem('dev:{"rooms":[7]}')]);
+    } };`;
+  await mkdir(join(project.home, "public"), { recursive: true });
+  await mkdir(join(project.home, "src"), { recursive: true });
+  await Bun.write(join(project.home, "public/index.html"), "<p>x</p>");
+  await Bun.write(join(project.home, "src/server.ts"), source);
+  await Bun.write(join(project.home, "21id.json"), JSON.stringify({ slug: "mails", public: "public", server: "src/server.ts", scopes: [] }));
+  const running = await startDev(project.context as any, await loadProject(project.home), { port: 0, watch: false });
+  try {
+    const [refused, redeemed] = (await (await fetch(`${running.appUrl}/api/x`)).json()) as any;
+    expect(refused).toEqual(["unauthenticated", 401]);
+    expect(redeemed.screen.config).toEqual({ rooms: [7] });
+  } finally {
+    await running.stop();
+  }
+});
+
 test("the app gets its own .env secrets, but never runtime or interpreter settings", async () => {
   const project = testContext({ fetch: async () => new Response(null, { status: 500 }) });
   const names = ["API_KEY", "QUOTED", "TWENTYONE_RPC_TOKEN", "BUN_OPTIONS", "NODE_OPTIONS"];

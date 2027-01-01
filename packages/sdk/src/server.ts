@@ -160,6 +160,8 @@ export class RpcError extends Error {
     message: string,
     readonly status: number,
     readonly retryAfter?: number,
+    /** Which limit was reached, when there are several: `mail.invite` says "student", "address" or "app". */
+    readonly limit?: string,
   ) {
     super(message);
     this.name = "RpcError";
@@ -187,11 +189,11 @@ async function rpc<T>(method: string, params: unknown): Promise<T> {
     proxy: "",
   } as RequestInit);
   const body = (await response.json().catch(() => null)) as
-    | { result?: T; error?: { code: string; message: string; retry_after?: number } }
+    | { result?: T; error?: { code: string; message: string; retry_after?: number; limit?: string } }
     | null;
   if (!body || body.error || !response.ok) {
     const error = body?.error;
-    throw new RpcError(error?.code ?? "rpc_failed", error?.message ?? "Runtime call failed", response.status, error?.retry_after);
+    throw new RpcError(error?.code ?? "rpc_failed", error?.message ?? "Runtime call failed", response.status, error?.retry_after, error?.limit);
   }
   return body.result as T;
 }
@@ -311,7 +313,7 @@ export type School21AllMethod =
   | "projects.graph"
   | "project";
 
-const call = <T>(api: "21id" | "school21" | "files", method: string, params: object, session: Session | null) =>
+const call = <T>(api: "21id" | "school21" | "files" | "mail" | "screens", method: string, params: object, session: Session | null) =>
   rpc<T>("call", { api, method, params, session: session?.token ?? null });
 
 /** Server-side `put` and `get` keep the whole file in memory. */
@@ -357,6 +359,54 @@ export const files = {
     if (!response.ok) throw new Error(`Download failed (${response.status})`);
     return new Uint8Array(await response.arrayBuffer());
   },
+};
+
+export interface MailInvite {
+  /** An outside address, or a student by `sub` or nickname: their school address is never shown to you. */
+  to: { email: string } | { user: string } | { nickname: string };
+  /** Your id of the event: 1 to 100 of `A-Z a-z 0-9 . _ : -`. One calendar entry per event and person. */
+  event: string;
+  kind: "invited" | "changed" | "cancelled" | "reminder";
+  /** 1 to 120 characters on one line. */
+  title: string;
+  /** ISO 8601 with an offset, which the mail shows. A `Date` or `Z` is shown in the time of the inviter's campus. */
+  starts_at: string | Date;
+  ends_at: string | Date;
+  /** Up to 120 characters on one line. */
+  place?: string;
+  /** HTTPS, on your app's own address or verified domain. */
+  url?: string;
+  /** Without it, a student's own language, else English. */
+  language?: "en" | "ru" | "uz" | "uz_new" | "tg";
+}
+export interface MailResult {
+  /** `skipped`: nobody to write to, or the person does not want it. The reason is never told. */
+  status: "sent" | "queued" | "skipped";
+}
+
+/**
+ * Invitations by e-mail, written and sent by 21ID in the student's name. An administrator has to
+ * allow it for your app. Only your server can call this.
+ */
+export const mail = {
+  /**
+   * `invited` needs the student's `session`; the other kinds work from a schedule for somebody
+   * invited before. Repeating the last call sends nothing. Errors: `mail_not_allowed`,
+   * `rate_limited` (see `limit`), `invalid_params`, `unauthenticated`, `mail_unavailable`.
+   */
+  invite: (invite: MailInvite, options: { session?: Session | null } = {}) => call<MailResult>("mail", "invite", invite, options.session ?? null),
+};
+
+/** 21ID screens, for people without an account. */
+export const screens = {
+  /**
+   * Proves that somebody stands at a screen your device app is assigned to. Pass what they scanned
+   * from its sign-in QR, or the code they typed. Works once, within 90 seconds, and signs nobody in:
+   * whether a door opens is your decision. Errors: `code_expired`, `rate_limited`.
+   */
+  redeem: (text: string) =>
+    // The QR also holds a sign-in code: only the guest code after the last dot leaves the app.
+    call<{ screen: Device & { door: boolean } }>("screens", "redeem", { code: /^(?:.*#)?[\w-]{43}\.([^.#]+)$/.exec(text.trim())?.[1] ?? text.trim().slice(0, 512) }, null),
 };
 
 /**

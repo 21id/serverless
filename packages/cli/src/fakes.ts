@@ -123,6 +123,17 @@ const ID21: Record<string, (params: any) => unknown> = {
     String(nickname).toLowerCase() === author.nickname ? { correct: true, guesses_left: 2, author } : { correct: false, guesses_left: 2, hint: "Tashkent" },
 };
 
+/** `dev:<configuration>` is a guest code of a local screen with that configuration; it can be used again. */
+export function fakeRedeem(code: unknown) {
+  const [, json] = /^dev:(\{.*\})$/s.exec(String(code)) ?? [];
+  try {
+    const config = JSON.parse(json ?? "");
+    return { screen: { id: "dev-screen", kind: "browser", name: "Dev screen", campus: "Tashkent", location: null, config, door: true } };
+  } catch {
+    throw Object.assign(new CliError("code_expired", 'This code does not work. Locally use dev:{"your":"configuration"}'), { status: 410 });
+  }
+}
+
 const SCOPE: Record<string, string> = {
   contacts: "contacts:read",
   communities: "communities:read",
