@@ -19,6 +19,15 @@
         "21id-cli": "workspace:*",
       },
     },
+    "examples/music": {
+      "name": "@21id/example-music",
+      "dependencies": {
+        "@21id/app": "workspace:*",
+      },
+      "devDependencies": {
+        "21id-cli": "workspace:*",
+      },
+    },
     "examples/starter": {
       "name": "@21id/example-starter",
       "dependencies": {
@@ -62,6 +71,8 @@
     "@21id/app": ["@21id/app@workspace:packages/sdk"],
 
     "@21id/example-hello": ["@21id/example-hello@workspace:examples/hello"],
+
+    "@21id/example-music": ["@21id/example-music@workspace:examples/music"],
 
     "@21id/example-starter": ["@21id/example-starter@workspace:examples/starter"],
 

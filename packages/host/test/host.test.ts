@@ -67,6 +67,7 @@ const runner: Runner = {
 };
 
 let clock = Date.parse("2026-01-01T00:00:00Z");
+let quotaDown = false;
 let host: Awaited<ReturnType<typeof startHost>>;
 const calls: { path: string; body: any }[] = [];
 
@@ -90,6 +91,7 @@ beforeAll(async () => {
         const body = request.method === "POST" ? await request.json() : null;
         calls.push({ path, body });
         if (path === "/apps") return Response.json({ items: hosted });
+        if (path === "/quota") return new Response(null, { status: quotaDown ? 503 : 204 });
         if (path === "/authorize") {
           if (body.access_token === "stale") return Response.json({ code: "recent_sign_in_required", detail: "Sign in again" }, { status: 428 });
           if (body.access_token === "expired") return Response.json({ detail: { code: "invalid_token", message: "Sign in" } }, { status: 401 });
@@ -397,6 +399,7 @@ test("an owner reads the source and public files of a version, and nothing else"
     const answer = await raw(host.publicUrl, `GET ${base}${path} HTTP/1.1\r\nHost: deploy.21app.uz\r\nAuthorization: Bearer owner-${app}\r\nConnection: close\r\n\r\n`);
     expect([path, answer.split("\r\n")[0]]).toEqual([path, "HTTP/1.1 404 Not Found"]);
   }
+  expect((await manage(APP_A, `deployments/${next.version}/files/source/%zz`)).status).toBe(404);
 });
 
 test("only the docs studio's pages may read the deploy API from a browser", async () => {
@@ -515,4 +518,86 @@ test("deploys are limited by owner quota, free disk and one at a time", async ()
   const lowDisk = await startHost({ ...options, minFreeBytes: Number.MAX_SAFE_INTEGER, deploysPerMinute: 1 });
   expect([await publish(lowDisk.publicUrl), await publish(lowDisk.publicUrl)]).toEqual([507, 429]);
   await lowDisk.stop();
+});
+
+test("21ID calls a device app and reads its files, with the internal token only", async () => {
+  const id = "7".repeat(8) + "-1111-4111-8111-111111111111";
+  hosted.push({ ...hosted[2]!, id, slug: "screens", owner: "screens", domains: [] });
+  await get("deploy.21app.uz", "/internal/refresh", { method: "POST", headers: { authorization: "Bearer runtime-token" } });
+  expect((await deploy(id, bundle(id, SERVER), "admin")).status).toBe(201);
+  const call = (body: object, token = "internal-token") =>
+    get("deploy.21app.uz", `/internal/apps/${id}/device`, { method: "POST", headers: { authorization: `Bearer ${token}` }, body: JSON.stringify(body) });
+  const sent = await call({ path: "/api/echo", method: "POST", headers: { "x-21id-device": "signed" }, body: '{"view":"home"}' });
+  const echo = (await sent.json()) as any;
+  expect(echo.body).toBe('{"view":"home"}');
+  expect(echo.headers["x-21id-device"]).toBe("signed");
+  expect(await (await call({ path: "/index.html", method: "GET" })).text()).toBe(`<h1>${id}</h1>`);
+  expect((await call({ path: "/api/echo", method: "POST" }, "runtime-token")).status).toBe(401);
+  for (const path of ["//elsewhere.example/x", "/api/../index.html", "http://elsewhere.example/"]) expect((await call({ path })).status).toBe(422);
+  expect((await call({ path: "/api/slow?ms=6000", method: "GET" })).status).toBe(504);
+  expect((await call({ path: "/api/echo", method: "POST", body: "x".repeat(64 * 1024) })).status).toBe(413);
+}, 15_000);
+
+/** Apps of their own, whatever the earlier tests did to the first six. */
+async function addApps(prefix: string, digits: string[], extra: Partial<HostedApp> = {}) {
+  const added = digits.map((digit) => ({ ...hosted[2]!, id: `${digit.repeat(8)}-1111-4111-8111-111111111111`, slug: prefix + digit, owner: prefix + digit, status: "approved" as const, hidden: false, listed: true, domains: [], ...extra }));
+  hosted.push(...added);
+  await get("deploy.21app.uz", "/internal/refresh", { method: "POST", headers: { authorization: "Bearer runtime-token" } });
+  for (const { id } of added) expect((await deploy(id, bundle(id, SERVER), "admin")).status).toBe(201);
+  return added.map((app) => ({ id: app.id, name: `${app.slug}.21app.uz` }));
+}
+
+test("requests held open are capped for each app and for all together", async () => {
+  clock += 60_000;
+  const apps = await addApps("load", ["a", "b", "c"]);
+  const ask = (app: number, path: string) => get(apps[app]!.name, path);
+  for (const i of [0, 1, 2]) expect((await ask(i, "/api/x")).status).toBe(200);
+  const slow = (app: number) => Array.from({ length: 20 }, () => ask(app, "/api/slow?ms=1500"));
+  const first = slow(0);
+  await Bun.sleep(300);
+  expect((await ask(0, "/api/x")).status).toBe(503);
+  const second = slow(1);
+  await Bun.sleep(300);
+  const over = await ask(2, "/api/x");
+  expect([over.status, over.headers.get("retry-after")]).toEqual([503, "1"]);
+  expect((await Promise.all([...first, ...second])).every((r) => r.status === 200)).toBe(true);
+  expect((await ask(2, "/api/x")).status).toBe(200);
+}, 15_000);
+
+test("one archive is prepared at a time", async () => {
+  clock += 60_000;
+  const [app] = await addApps("big", ["e"]);
+  // Noise does not compress away, so preparing the download outlasts the arrival of the second request.
+  const noise = Array.from({ length: 60_000 }, () => crypto.randomUUID()).join("");
+  const version = ((await (await deploy(app!.id, bundle(app!.id, undefined, {}, [["public/noise.txt", noise]]), "admin")).json()) as any).version;
+  const ask = () => manage(app!.id, `deployments/${version}/archive`, {}, "admin");
+  const both = await Promise.all([ask(), ask()]);
+  expect(both.map((r) => r.status).sort()).toEqual([200, 503]);
+}, 15_000);
+
+test("a nearly full database is reported to web-app once a day, and again if the report failed", async () => {
+  clock += 60_000;
+  const [full] = await addApps("full", ["d"], { limits: { db_mb: 5 } });
+  const query = async (sql: string) =>
+    (await get(full!.name, "/api/rpc", { method: "POST", body: JSON.stringify({ method: "db.query", params: { sql, params: [] } }) })).json() as Promise<any>;
+  await query("CREATE TABLE t (b BLOB)");
+  let last: any;
+  // Enough for SQLite to move its log into the main file, which is what gets measured.
+  for (let i = 0; i < 20 && !last?.error; i++) last = await query("INSERT INTO t VALUES (zeroblob(500000))");
+  expect(last.error.code).toBe("quota_exceeded");
+  await Bun.sleep(100);
+  const reports = () => calls.filter((c) => c.path === "/quota" && c.body.app_id === full!.id);
+  expect(reports().length).toBe(1);
+  expect(reports()[0]!.body.limit_bytes).toBe(5 * 1024 * 1024);
+  const logs = (await (await manage(full!.id, "logs", {}, "admin")).json()) as { items: { message: string }[] };
+  expect(logs.items.some((e) => e.message.startsWith("quota_exceeded:"))).toBe(true);
+  await host.checkQuotas();
+  expect(reports().length).toBe(1);
+  clock += 86_400_000;
+  quotaDown = true;
+  await host.checkQuotas();
+  quotaDown = false;
+  await host.checkQuotas();
+  await host.checkQuotas();
+  expect(reports().length).toBe(3);
 });

@@ -1,4 +1,5 @@
 /** Browser side of a 21ID mini-app: launch handshake inside 21ID, OAuth with PKCE on the app's own domain. */
+import { sendUpload, type StartedUpload } from "./files.ts";
 
 const PORTAL = "https://app.21id.uz";
 const ISSUER = "https://auth.21id.uz";
@@ -153,6 +154,15 @@ export function openLink(url: string): void {
   if (target.protocol !== "https:") throw new Error("openLink accepts https links only");
   if (framed()) post({ type: "21id:open-link", url: target.href });
   else window.open(target.href, "_blank", "noopener,noreferrer");
+}
+
+/** Sends a file to the address of `files.upload`; then ask your server to call `files.complete`. */
+export const uploadFile = (started: StartedUpload, file: Blob, onProgress?: (sent: number) => void) => sendUpload(started, file, { onProgress });
+
+/** Saves a file from a `files.link(path, { download })` address. Inside 21ID the portal opens it, after asking. */
+export function download(url: string): void {
+  if (framed()) post({ type: "21id:open-link", url });
+  else location.assign(url);
 }
 
 const base64url = (bytes: Uint8Array) =>

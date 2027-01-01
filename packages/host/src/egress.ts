@@ -18,12 +18,12 @@ special6.addSubnet("2001:db8::", 32, "ipv6");
 special6.addSubnet("2002::", 16, "ipv6");
 
 /** Extra addresses or CIDRs to refuse, such as this server's public IP. */
-export function blockList(entries: string[]): BlockList {
+export function blockList(entries: string[], name = "EGRESS_BLOCK"): BlockList {
   const list = new BlockList();
   for (const entry of entries) {
     const [address = "", bits] = entry.split("/");
     const family = isIP(address) === 6 ? "ipv6" : "ipv4";
-    if (!isIP(address)) throw new Error(`EGRESS_BLOCK entry is not an address: ${entry}`);
+    if (!isIP(address)) throw new Error(`${name} entry is not an address: ${entry}`);
     if (bits === undefined) list.addAddress(address, family);
     else list.addSubnet(address, Number(bits), family);
   }

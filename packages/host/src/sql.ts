@@ -37,12 +37,22 @@ const BASE =
 // No single value may be larger than a result: `zeroblob(900000000)` is refused unallocated.
 const OPEN = { allowExtension: false, limits: { length: 8 * 1024 * 1024 } };
 
-export function openDatabase(path: string): DatabaseSync {
+const capped = new WeakMap<DatabaseSync, number>();
+
+/** An administrator may change an app's limit while its database is open. */
+function cap(db: DatabaseSync, bytes: number): DatabaseSync {
+  if (capped.get(db) === bytes) return db;
+  const { page_size } = db.prepare("PRAGMA page_size").get() as { page_size: number };
+  // Below the present size SQLite keeps that size: nothing grows, and deleting still works.
+  db.exec(`PRAGMA max_page_count=${Math.floor(bytes / page_size)}`);
+  capped.set(db, bytes);
+  return db;
+}
+
+export function openDatabase(path: string, bytes = LIMITS.dbBytes): DatabaseSync {
   const db = new DatabaseSync(path, OPEN);
   db.exec(BASE + "PRAGMA journal_mode=WAL; PRAGMA trusted_schema=OFF");
-  const { page_size } = db.prepare("PRAGMA page_size").get() as { page_size: number };
-  db.exec(`PRAGMA max_page_count=${Math.floor(LIMITS.dbBytes / page_size)}`);
-  return db;
+  return cap(db, bytes);
 }
 
 type Scalar = string | number | null | Uint8Array;
@@ -206,7 +216,14 @@ function kv(db: DatabaseSync, method: string, params: Record<string, unknown>) {
   });
 }
 
-export function dispatch(db: () => DatabaseSync, store: () => DatabaseSync, method: string, params: Record<string, unknown>) {
+export function dispatch(
+  open: () => DatabaseSync,
+  store: () => DatabaseSync,
+  method: string,
+  params: Record<string, unknown>,
+  dbBytes = LIMITS.dbBytes,
+) {
+  const db = () => cap(open(), dbBytes);
   try {
     switch (method) {
       case "db.query":
@@ -234,7 +251,7 @@ export function dispatch(db: () => DatabaseSync, store: () => DatabaseSync, meth
     if (error instanceof RpcError) throw error;
     const message = error instanceof Error ? error.message : String(error);
     if (/out of memory|string or blob too big/.test(message)) throw new RpcError(413, "result_too_large", "The query used too much memory");
-    if (/database or disk is full/.test(message)) throw new RpcError(413, "quota_exceeded", "Database is full (50 MB)");
+    if (/database or disk is full/.test(message)) throw new RpcError(413, "quota_exceeded", `Database is full (${Math.round(dbBytes / 1024 / 1024)} MB)`);
     throw new RpcError(400, "sql_error", message);
   }
 }

@@ -7,6 +7,9 @@ export const LABEL = "uz.21id.app";
 const BOOT = readFileSync(join(import.meta.dir, "boot.js"), "utf8");
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
 
+/** An app, or `<app>.<version>`: the same app running the version a screen was approved for. */
+const CONTAINER = new RegExp(`${UUID.source.slice(0, -1)}(\\.[1-9]\\d{0,8})?$`);
+
 export class BadRequest extends Error {}
 
 export interface DockerOptions {
@@ -81,7 +84,7 @@ export function docker(options: DockerOptions) {
   }
 
   const name = (appId: unknown) => {
-    if (typeof appId !== "string" || !UUID.test(appId)) throw new BadRequest("invalid appId");
+    if (typeof appId !== "string" || !CONTAINER.test(appId)) throw new BadRequest("invalid appId");
     return prefix + appId;
   };
 

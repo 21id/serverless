@@ -1,4 +1,5 @@
 import { chmod, mkdir, rename, rm } from "node:fs/promises";
+import { hostname } from "node:os";
 import { join } from "node:path";
 import { CliError, DEFAULT_ORIGINS, type Context, type Origins } from "./context.ts";
 
@@ -11,6 +12,8 @@ interface Tokens extends Origins {
   /** What 21ID granted, space separated. */
   scope?: string;
   expires_at: number;
+  /** The refresh token is in the system keychain, not in this file. */
+  keychain?: boolean;
 }
 
 function configDir(env: Context["env"]): string {
@@ -28,7 +31,12 @@ async function save(context: Context, tokens: Tokens): Promise<void> {
   await chmod(dir, 0o700);
   const temporary = join(dir, `token.${process.pid}.tmp`);
   await rm(temporary, { force: true });
-  await Bun.write(temporary, JSON.stringify(tokens), { mode: 0o600 });
+  let stored: Tokens = { ...tokens, keychain: undefined };
+  if (tokens.refresh_token && (await context.keychain?.set(dir, tokens.refresh_token))) {
+    const { refresh_token: __, ...rest } = stored;
+    stored = { ...rest, keychain: true };
+  }
+  await Bun.write(temporary, JSON.stringify(stored), { mode: 0o600 });
   await chmod(temporary, 0o600);
   await rename(temporary, tokenPath(context.env));
 }
@@ -37,7 +45,14 @@ async function load(context: Context): Promise<Tokens | null> {
   const file = Bun.file(tokenPath(context.env));
   if (!(await file.exists())) return null;
   const tokens = (await file.json().catch(() => null)) as Tokens | null;
-  return tokens?.issuer && tokens.api && tokens.deploy ? tokens : null;
+  if (!tokens?.issuer || !tokens.api || !tokens.deploy) return null;
+  if (tokens.keychain) tokens.refresh_token = (await context.keychain?.get(configDir(context.env))) ?? undefined;
+  return tokens;
+}
+
+async function forget(context: Context) {
+  await context.keychain?.delete(configDir(context.env));
+  await rm(tokenPath(context.env), { force: true });
 }
 
 /** Whether a token is stored. It may still have expired. */
@@ -106,6 +121,7 @@ export async function login(context: Context, options: { open?: boolean; origins
     if (poll.ok) {
       const tokens = tokensFrom(target, poll.body);
       await save(context, tokens);
+      await register(context, tokens);
       if (tokens.scope !== undefined && !tokens.scope.split(" ").includes("apps:manage"))
         context.err(`This login cannot manage your apps, so deploy and the other app commands will be refused.\n${ACCEPT_MANAGE}.`);
       return tokens;
@@ -117,6 +133,48 @@ export async function login(context: Context, options: { open?: boolean; origins
     else if (error !== "authorization_pending") throw new CliError("login_failed", `Sign-in failed: ${error ?? poll.status}`);
   }
   throw new CliError("login_expired", "The code expired before it was confirmed", "Run `21id login` again");
+}
+
+const csrf = { "content-type": "application/json", "x-21id": "1" };
+
+/** So that the security page can tell this computer's login from the others. Never fails a login. */
+async function register(context: Context, tokens: Tokens): Promise<void> {
+  await context
+    .fetch(new URL("/api/me/reauth/cli/register", tokens.api), {
+      method: "POST",
+      headers: { ...csrf, authorization: `Bearer ${tokens.access_token}` },
+      body: JSON.stringify({ name: hostname().slice(0, 64) || "computer" }),
+      redirect: "error",
+      signal: AbortSignal.timeout(10_000),
+    })
+    .catch(() => {});
+}
+
+/** One tap in Telegram for an action the server will not do on the sign-in alone. */
+async function confirm(context: Context, tokens: Tokens, action: string): Promise<void> {
+  const post = async (path: string, body: object) => {
+    const response = await context.fetch(new URL(`/api/me/reauth/cli/telegram/${path}`, tokens.api), {
+      method: "POST",
+      headers: { ...csrf, authorization: `Bearer ${tokens.access_token}` },
+      body: JSON.stringify(body),
+      redirect: "error",
+      signal: AbortSignal.timeout(10_000),
+    });
+    const answer = (await response.json().catch(() => null)) as any;
+    if (!response.ok)
+      throw new CliError(answer?.code ?? "confirmation_failed", answer?.message ?? `Could not ask for confirmation (${response.status})`);
+    return answer;
+  };
+  const { id, number } = await post("start", { action });
+  context.err(`Approve in Telegram: tap the number ${number}.`);
+  context.progress("Waiting for you to confirm");
+  for (let waited = 0; waited < 120; waited += 2) {
+    await context.sleep(2000);
+    const { state } = await post("status", { id, action });
+    if (state === "approved") return;
+    if (state !== "pending") break;
+  }
+  throw new CliError("not_confirmed", "The action was not confirmed in Telegram", "Run the command again");
 }
 
 /**
@@ -134,7 +192,7 @@ export async function logout(context: Context): Promise<{ revoked: boolean; vali
     );
     if (!revoked) break;
   }
-  await rm(tokenPath(context.env), { force: true });
+  await forget(context);
   if (revoked || !tokens) return { revoked: true };
   const left = tokens.expires_at - Math.floor(Date.now() / 1000);
   // Nothing that can still be used was left behind.
@@ -158,7 +216,7 @@ async function refresh(context: Context, tokens: Tokens): Promise<Tokens> {
   });
   if (!response.ok) {
     if (response.body.error !== "invalid_grant") throw new CliError("refresh_failed", `21ID answered ${response.status}`);
-    await rm(tokenPath(context.env), { force: true });
+    await forget(context);
     throw expired;
   }
   const next = tokensFrom(tokens, response.body, tokens);
@@ -166,9 +224,16 @@ async function refresh(context: Context, tokens: Tokens): Promise<Tokens> {
   return next;
 }
 
+/** The server's error code and fields, from a copy of the response. */
+async function problem(response: Response): Promise<{ code?: string; action?: string }> {
+  const body = (await response.clone().json().catch(() => null)) as any;
+  return (body?.error ?? body?.detail ?? body) || {};
+}
+
 /**
- * Authorised call. Refreshes an old token, and when the server asks for a fresh
- * sign-in (428) logs in again and repeats the request once.
+ * Authorised call. Refreshes an old token. When the server asks for a proof (428), it signs
+ * in again or asks for a tap in Telegram, each at most once, and repeats the request. In a
+ * script it says what to do and stops.
  */
 export async function authorized(context: Context, url: string | URL, init: RequestInit = {}): Promise<Response> {
   let tokens = await load(context);
@@ -188,10 +253,21 @@ export async function authorized(context: Context, url: string | URL, init: Requ
     tokens = await refresh(context, tokens);
     response = await send();
   }
-  if (response.status === 428) {
-    if (!context.interactive) throw new CliError("fresh_login_required", "This action needs a fresh sign-in", "Run `21id login`, then retry");
-    context.err("This action needs a fresh sign-in.");
-    tokens = await login(context, { origins: tokens });
+  let signedIn = false;
+  let tapped = false;
+  while (response.status === 428) {
+    const { code, action } = await problem(response);
+    if (code === "confirmation_required" && !tapped) {
+      if (!context.interactive)
+        throw new CliError("confirmation_required", "This action needs a tap in Telegram", "Run the command in a terminal");
+      tapped = true;
+      await confirm(context, tokens, action ?? "secrets");
+    } else if (code !== "confirmation_required" && !signedIn) {
+      if (!context.interactive) throw new CliError("fresh_login_required", "This action needs a fresh sign-in", "Run `21id login`, then retry");
+      context.err("This action needs a fresh sign-in.");
+      signedIn = true;
+      tokens = await login(context, { origins: tokens });
+    } else break;
     response = await send();
   }
   return response;

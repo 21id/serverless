@@ -6,6 +6,7 @@
   "description": "SDK for 21ID mini-apps",
   "exports": {
     "./client": "./src/client.ts",
+    "./files": "./src/files.ts",
     "./server": "./src/server.ts",
     "./widget": "./src/widget.ts"
   },

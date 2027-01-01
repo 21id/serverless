@@ -1,4 +1,5 @@
-import { gunzipSync, gzipSync } from "node:zlib";
+import { promisify } from "node:util";
+import { gunzipSync, gzip, gzipSync } from "node:zlib";
 import { RpcError } from "./errors.ts";
 
 export const ARCHIVE_LIMITS = {
@@ -173,6 +174,15 @@ function header(path: string, size: number): Uint8Array {
 
 /** Deterministic tar.gz with regular files only, no owner names or times. */
 export function tarGz(files: ArchiveFile[]): Uint8Array<ArrayBuffer> {
+  return gzipSync(tar(files));
+}
+
+/** The same, compressed off the thread that serves every app. */
+export async function tarGzAsync(files: ArchiveFile[]): Promise<Uint8Array<ArrayBuffer>> {
+  return (await promisify(gzip)(tar(files))) as Uint8Array<ArrayBuffer>;
+}
+
+function tar(files: ArchiveFile[]): Uint8Array {
   const size = files.reduce((sum, f) => sum + BLOCK + Math.ceil(f.data.length / BLOCK) * BLOCK, 2 * BLOCK);
   const tar = new Uint8Array(size);
   let at = 0;
@@ -181,5 +191,5 @@ export function tarGz(files: ArchiveFile[]): Uint8Array<ArrayBuffer> {
     tar.set(data, at + BLOCK);
     at += BLOCK + Math.ceil(data.length / BLOCK) * BLOCK;
   }
-  return gzipSync(tar);
+  return tar;
 }

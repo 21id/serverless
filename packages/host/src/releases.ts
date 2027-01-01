@@ -6,7 +6,7 @@ import { parseCompatibility, type Compatibility } from "./compatibility.ts";
 import { parseCron, type Cron } from "./cron.ts";
 import { RpcError } from "./errors.ts";
 import { appDir } from "./store.ts";
-import { readArchive, safePath, tarGz } from "./tar.ts";
+import { readArchive, safePath, tarGzAsync } from "./tar.ts";
 import { checkWidgetFiles, parseWidgets, widgetHash, type Widget } from "./widgets.ts";
 
 const KEEP_VERSIONS = 20;
@@ -305,9 +305,9 @@ export class Releases {
     return join(root, path);
   }
 
-  download(appId: string, version: number): Uint8Array<ArrayBuffer> {
+  download(appId: string, version: number): Promise<Uint8Array<ArrayBuffer>> {
     const root = this.#path(appId, "versions", String(version));
-    return tarGz(this.files(appId, version).items.map(({ path }) => ({ path, data: readFileSync(join(root, path)) })));
+    return tarGzAsync(this.files(appId, version).items.map(({ path }) => ({ path, data: readFileSync(join(root, path)) })));
   }
 
   schedules(appId: string): Schedule[] {
@@ -384,24 +384,26 @@ export class Releases {
     return [this.#path(appId, "logs.1.jsonl"), this.#path(appId, "logs.jsonl")] as const;
   }
 
-  #entries(appId: string): LogEntry[] {
-    return this.#logFiles(appId).flatMap((file) => {
-      try {
-        return readFileSync(file, "utf8")
-          .split("\n")
-          .filter(Boolean)
-          .map((line) => JSON.parse(line) as LogEntry);
-      } catch (error) {
-        if ((error as { code?: string }).code === "ENOENT") return [];
-        throw error;
-      }
-    });
+  /** Unparsed lines of one log file, oldest first. */
+  #lines(file: string): string[] {
+    try {
+      return readFileSync(file, "utf8").split("\n").filter(Boolean);
+    } catch (error) {
+      if ((error as { code?: string }).code === "ENOENT") return [];
+      throw error;
+    }
+  }
+
+  #lastSeq(appId: string): number {
+    const [previous, current] = this.#logFiles(appId);
+    const line = this.#lines(current).at(-1) ?? this.#lines(previous).at(-1);
+    return line ? (JSON.parse(line) as LogEntry).seq : 0;
   }
 
   log(appId: string, level: string, message: string) {
     // A late line, from a proxy connection or a schedule, must not recreate the folder.
     if (this.erased(appId)) return;
-    let seq = this.#seq.get(appId) ?? this.#entries(appId).at(-1)?.seq ?? 0;
+    let seq = this.#seq.get(appId) ?? this.#lastSeq(appId);
     this.#seq.set(appId, ++seq);
     // Control characters could rewrite a developer's terminal.
     const clean = message.slice(0, 8192).replace(/[\x00-\x08\x0b-\x1f\x7f-\x9f]/g, (c) => `\\x${c.charCodeAt(0).toString(16).padStart(2, "0")}`);
@@ -414,8 +416,30 @@ export class Releases {
 
   logs(appId: string, after = 0, limit = 1000): LogEntry[] {
     const oldest = new Date(Date.now() - LOG_AGE).toISOString();
-    return this.#entries(appId)
-      .filter((e) => e.seq > after && e.at >= oldest)
-      .slice(0, limit);
+    const wanted = (line: string) => {
+      const entry = JSON.parse(line) as LogEntry;
+      return entry.seq > after && entry.at >= oldest;
+    };
+    // Lines are in order, so the first wanted one is found by halving: only what is
+    // returned gets parsed, on the thread that serves every app.
+    const from = (lines: string[]) => {
+      let low = 0;
+      let high = lines.length;
+      while (low < high) {
+        const middle = (low + high) >> 1;
+        if (wanted(lines[middle]!)) high = middle;
+        else low = middle + 1;
+      }
+      return low;
+    };
+    const [previous, current] = this.#logFiles(appId);
+    let lines = this.#lines(current);
+    let start = from(lines);
+    if (start === 0) {
+      // Older lines may be wanted too.
+      const older = this.#lines(previous);
+      lines = older.slice(from(older)).concat(lines);
+    }
+    return lines.slice(start, start + limit).map((line) => JSON.parse(line) as LogEntry);
   }
 }

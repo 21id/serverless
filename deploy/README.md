@@ -110,6 +110,15 @@ About 1.5 GB remains for the system, Dokploy, Traefik, web-app, auth-api, Mongo 
 `free -m` and `docker stats --no-stream` before the first deploy; if less than 2.2 GB is available,
 set `MAX_RUNNING=3` for the host and add swap. A separate server avoids sharing with identity.
 
+## Campus networks and per-app limits
+
+`CAMPUS_NETWORKS` (comma-separated CIDR) and `CAMPUS_IP_MULTIPLIER` (default 10) stretch the limits
+per address for a campus, as the same settings do in web-app and auth-api.
+
+An administrator sets the database size (default 50 MB), the containers an owner may hold and a
+reserved place on the app's page in the portal. At most `MAX_RUNNING - 2` places are reserved. The
+database volume must have room for the sizes given.
+
 ## Backups
 
 Volume `21id-serverless_data` holds every app's versions, secrets and logs, and

@@ -188,3 +188,34 @@ describe("compatibility", () => {
     expect(t.seen.at(-1)).toBe(`GET /v1/apps/${APP}/deployments`);
   });
 });
+
+test("device deploy, versions and rollback use the app's device releases", async () => {
+  const bodies: unknown[] = [];
+  const release = { number: 2, status: "approved", kinds: ["panel-480"], submitted_at: "2027-01-01T00:00:00Z", note: "" };
+  const block = { entry: "/api/device", kinds: ["panel-480"], public: true };
+  const t = await signedIn(
+    (path, init) => {
+      if (init.body) bodies.push(JSON.parse(String(init.body)));
+      if (path.endsWith("/rollback")) return { number: 1, moved: 2 };
+      return init.method === "POST" ? { number: 2, status: "pending" } : { items: [release], assigned: [{ name: "Hall", release: 2 }] };
+    },
+    { appId: APP, server: "server.ts", device: block },
+  );
+  expect((await t.cli("device", "deploy", "--note", "floor 2")).out).toContain("release 2 waits for review");
+  expect((await t.cli("device", "versions")).out).toContain("Hall: release 2");
+  expect((await t.cli("device", "rollback", "1")).out).toContain("use release 1");
+  expect((await t.cli("device", "rollback")).code).toBe(2);
+  expect(t.seen.map((line) => line.replace(APP, "APP"))).toEqual([
+    "POST /api/v1/apps/APP/device/releases",
+    "GET /api/v1/apps/APP/device/releases",
+    "POST /api/v1/apps/APP/device/rollback",
+  ]);
+  expect(bodies).toEqual([{ ...block, note: "floor 2" }, { version: 1 }]);
+});
+
+test("device deploy refuses a project without a device block", async () => {
+  const t = await signedIn(() => ({}));
+  const done = await t.cli("device", "deploy");
+  expect(done.code).toBe(1);
+  expect(done.err).toContain('no "device" block');
+});

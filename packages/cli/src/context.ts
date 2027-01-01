@@ -1,3 +1,4 @@
+import { systemKeychain, type Keychain } from "./keychain.ts";
 import type { Terminal } from "./ui.ts";
 
 export type FetchLike = (input: string | URL | Request, init?: RequestInit) => Promise<Response>;
@@ -19,6 +20,8 @@ export interface Context {
   terminal?: Terminal;
   /** Says what is being waited for; shows nothing in scripts. */
   progress(label: string): void;
+  /** Where the refresh token is kept; without one, in the private token file. */
+  keychain?: Keychain;
 }
 
 export class CliError extends Error {
@@ -53,6 +56,7 @@ export const defaultContext = (): Context => ({
   json: false,
   terminal: process.stdin.isTTY && process.stdout.isTTY && process.stderr.isTTY ? { input: process.stdin, output: process.stdout } : undefined,
   progress: () => {},
+  keychain: systemKeychain(),
 });
 
 /** Where the token is used. Only `21id login` flags change them, never the environment or a project file. */

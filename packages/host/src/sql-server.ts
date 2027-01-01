@@ -12,12 +12,13 @@ export function serveStore(socket: string, store: AppStore) {
     maxRequestBodySize: 4 * 1024 * 1024,
     async fetch(request) {
       try {
-        const { appId, method, params } = await readJsonBody(request, 4 * 1024 * 1024);
+        const { appId, method, params, dbBytes } = await readJsonBody(request, 4 * 1024 * 1024);
         if (typeof appId !== "string") throw new RpcError(400, "invalid_app", "Invalid application id");
         const { pathname } = new URL(request.url);
         if (pathname === "/erase") return Response.json({ result: await store.erase(appId) });
         if (pathname === "/sizes") return Response.json(await store.sizes(appId));
-        return Response.json({ result: await store.call(appId, String(method), params as Record<string, unknown>) });
+        const limit = typeof dbBytes === "number" ? dbBytes : undefined;
+        return Response.json({ result: await store.call(appId, String(method), params as Record<string, unknown>, limit) });
       } catch (error) {
         return errorResponse(error);
       }

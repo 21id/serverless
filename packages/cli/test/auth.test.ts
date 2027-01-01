@@ -238,3 +238,91 @@ describe("logout", () => {
     expect(t.err).toEqual([]);
   });
 });
+
+describe("a lasting login", () => {
+  test("a sign-in the server still finds too old is retried once, then reported, never looped", async () => {
+    let asked = 0;
+    const t = cli([null, null, null], () => (asked++, Response.json({ code: "recent_sign_in_required" }, { status: 428 })));
+    await run(["login"], t.context);
+    expect(await run(["apps"], t.context)).toBe(1);
+    expect(asked).toBe(2);
+  });
+
+  test("a secret is confirmed with one tap, not a new login", async () => {
+    let tapped = false;
+    const t = cli([null], (url) => {
+      if (url.pathname.endsWith("/telegram/start")) return Response.json({ id: "a".repeat(32), number: 42 });
+      if (url.pathname.endsWith("/telegram/status")) return (tapped = true), Response.json({ state: "approved" });
+      return tapped ? Response.json([]) : Response.json({ code: "confirmation_required", action: "secrets" }, { status: 428 });
+    });
+    await run(["login"], t.context);
+    expect(await run(["apps"], t.context)).toBe(0);
+    expect(t.err.join()).toContain("42");
+    expect(t.issuer.seen.filter((form) => form.get("scope"))).toHaveLength(1);
+  });
+
+  test("the refresh token goes to the keychain and leaves the file", async () => {
+    const stored = new Map<string, string>();
+    const t = cli([null]);
+    const context = {
+      ...t.context,
+      keychain: {
+        get: async (account: string) => stored.get(account) ?? null,
+        set: async (account: string, secret: string) => (stored.set(account, secret), true),
+        delete: async (account: string) => void stored.delete(account),
+      },
+    };
+    await run(["login"], context);
+    expect(await Bun.file(t.token).text()).not.toContain("rt1");
+    expect([...stored.values()]).toEqual(["rt1"]);
+    await run(["logout"], context);
+    expect(stored.size).toBe(0);
+  });
+});
+
+describe("a network that fails", () => {
+  test("does not fail a login that only could not be named, and logout still removes the token", async () => {
+    const issuer = fakeIssuer();
+    const t = testContext({
+      fetch: async (input, init) => {
+        const { pathname } = new URL(String(input));
+        if (pathname.endsWith("/register") || pathname === "/oauth2/revoke") throw new TypeError("offline");
+        return (await issuer.handle(input, init))!;
+      },
+    });
+    const token = join(t.env.TWENTYONE_CONFIG_DIR!, "token.json");
+    expect(await run(["login"], t.context)).toBe(0);
+    expect(await Bun.file(token).exists()).toBe(true);
+    expect(await run(["logout"], t.context)).toBe(0);
+    expect(await Bun.file(token).exists()).toBe(false);
+    expect(t.err.join()).toContain("could not be told");
+  });
+});
+
+describe("answers and files that are not what they should be", () => {
+  test("a damaged token file is no login, and the config directory follows XDG", async () => {
+    const t = cli([null]);
+    const env = { ...t.env, TWENTYONE_CONFIG_DIR: undefined, XDG_CONFIG_HOME: join(t.home, "xdg") };
+    expect(await run(["login"], { ...t.context, env })).toBe(0);
+    const token = join(t.home, "xdg", "21id", "token.json");
+    await Bun.write(token, "{damaged");
+    expect(await run(["apps", "--json"], { ...t.context, env })).toBe(1);
+    expect(failure(t.out)).toBe("not_logged_in");
+    expect(await run(["apps", "--json"], { ...t.context, env: {} })).toBe(1);
+    expect(failure(t.out)).toBe("no_config_dir");
+  });
+  test("an error page instead of JSON is reported by its status", async () => {
+    const t = cli([null], () => new Response("<html>", { status: 502 }));
+    await run(["login"], t.context);
+    expect(await run(["apps", "--json"], t.context)).toBe(1);
+    expect(failure(t.out)).toBe("http_502");
+  });
+  test("a confirmation that cannot be asked for stops the command", async () => {
+    const t = cli([null], (url) =>
+      url.pathname.includes("/reauth/") ? new Response("<html>", { status: 503 }) : Response.json({ code: "confirmation_required" }, { status: 428 }),
+    );
+    await run(["login"], t.context);
+    expect(await run(["apps"], t.context)).toBe(1);
+    expect(t.err.join()).toContain("Could not ask for confirmation (503)");
+  });
+});

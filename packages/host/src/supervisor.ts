@@ -22,12 +22,19 @@ interface Instance {
 export interface Tenant {
   owner: string;
   listed: boolean;
+  /** Containers the owner may hold when this app starts; set by an administrator. */
+  containers?: number | null;
 }
+
+// A container is keyed by its app id, or `<app id>.<version>` when it runs an older version.
+const appPart = (key: string) => key.split(".", 1)[0]!;
 
 interface SupervisorOptions {
   runner: Runner;
   env(appId: string, token: string): Record<string, string>;
   maxRunning?: number;
+  /** Apps with a place kept for them: nobody else takes it and they are never evicted for others. */
+  reserved?(): string[];
   idleMs?: number;
   readyMs?: number;
   /** A container busy without a pause for this long may be evicted anyway. */
@@ -42,7 +49,14 @@ export class Supervisor {
   constructor(private options: SupervisorOptions) {}
 
   appOf(token: string): string | undefined {
-    return this.#tokens.get(token);
+    const key = this.#tokens.get(token);
+    return key === undefined ? undefined : appPart(key);
+  }
+
+  /** The older version a container was started for; undefined: the live one. */
+  versionOf(token: string): number | undefined {
+    const version = this.#tokens.get(token)?.split(".")[1];
+    return version === undefined ? undefined : Number(version);
   }
 
   isRunning(appId: string) {
@@ -57,7 +71,7 @@ export class Supervisor {
     return (this.options.now ?? Date.now)();
   }
 
-  /** Run `use` against a started container of the app. */
+  /** Run `use` against a started container of the app (`key`: see `appPart`). */
   async with<T>(appId: string, tenant: Tenant, use: (address: string) => Promise<T>): Promise<T> {
     const { address, release } = await this.hold(appId, tenant);
     try {
@@ -88,15 +102,32 @@ export class Supervisor {
 
   /**
    * The container to stop before another may start, if any. One owner holds at most two
-   * slots (one while unlisted), and unlisted apps together never take the slots of listed ones.
+   * slots (one while unlisted) unless an administrator gave the app more, unlisted apps
+   * together never take the slots of listed ones, and reserved places are left free.
    */
-  #victim({ owner, listed }: Tenant): string | undefined {
+  #victim(key: string, { owner, listed, containers }: Tenant): string | undefined {
     const max = this.options.maxRunning ?? 5;
+    // Two places at least stay for everybody else.
+    const reserved = new Set(this.options.reserved?.().slice(0, Math.max(0, max - 2)));
+    const kept = (k: string) => reserved.has(appPart(k));
     const all = [...this.#apps];
-    const own = all.filter(([, i]) => i.owner === owner);
-    const unlisted = all.filter(([, i]) => !i.listed);
-    const full =
-      own.length >= (listed ? 2 : 1) ? own : !listed && unlisted.length >= Math.max(1, max - 3) ? unlisted : all.length >= max ? all : null;
+    const pool = all.filter(([k]) => !kept(k));
+    let full: typeof all | null;
+    if (kept(key)) full = all.length >= max ? pool : null;
+    else {
+      const own = pool.filter(([, i]) => i.owner === owner);
+      const unlisted = pool.filter(([, i]) => !i.listed);
+      // A reserved app running an older version beside the live one holds a second place.
+      const held = reserved.size + all.filter(([k]) => kept(k) && k.includes(".")).length;
+      full =
+        own.length >= (containers ?? (listed ? 2 : 1))
+          ? own
+          : !listed && unlisted.length >= Math.max(1, max - 3)
+            ? unlisted
+            : pool.length >= max - held
+              ? pool
+              : null;
+    }
     if (!full) return;
     const stale = this.#now() - (this.options.maxBusyMs ?? 120_000);
     const [victim] = full
@@ -110,8 +141,8 @@ export class Supervisor {
     const existing = this.#apps.get(appId);
     if (existing) return existing;
     // The slot is taken before anything is awaited, so the cap cannot be overrun.
-    const victim = this.#victim(tenant);
-    const evicted = victim === undefined ? undefined : this.stop(victim);
+    const victim = this.#victim(appId, tenant);
+    const evicted = victim === undefined ? undefined : this.#stop(victim);
     const token = randomBytes(32).toString("base64url");
     const instance: Instance = {
       token,
@@ -138,7 +169,7 @@ export class Supervisor {
     })();
     instance.ready.catch((error) => {
       console.error(`start of ${appId} failed:`, error instanceof Error ? error.message : error);
-      if (this.#apps.get(appId) === instance) void this.stop(appId);
+      if (this.#apps.get(appId) === instance) void this.#stop(appId);
     });
     return instance;
   }
@@ -159,7 +190,13 @@ export class Supervisor {
     throw new RpcError(502, "app_failed", "The application did not start; see its logs");
   }
 
-  stop(appId: string): Promise<void> {
+  /** Stops every container of the app. */
+  async stop(appId: string): Promise<void> {
+    const keys = new Set([appId, ...this.#apps.keys(), ...this.#stopping.keys()].filter((k) => appPart(k) === appId));
+    await Promise.all([...keys].map((key) => this.#stop(key)));
+  }
+
+  #stop(appId: string): Promise<void> {
     const instance = this.#apps.get(appId);
     if (!instance) return this.#stopping.get(appId) ?? Promise.resolve();
     this.#apps.delete(appId);
@@ -176,7 +213,7 @@ export class Supervisor {
   async sweep() {
     const limit = this.#now() - (this.options.idleMs ?? 5 * 60_000);
     await Promise.all(
-      [...this.#apps].filter(([, i]) => i.inflight === 0 && i.lastUsed <= limit).map(([appId]) => this.stop(appId)),
+      [...this.#apps].filter(([, i]) => i.inflight === 0 && i.lastUsed <= limit).map(([key]) => this.#stop(key)),
     );
     // A container whose stop failed earlier is still there: try again.
     for (const { appId } of await this.options.runner.list()) {
