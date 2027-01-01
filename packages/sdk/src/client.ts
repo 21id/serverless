@@ -6,13 +6,17 @@ const SESSION_PATH = "/api/21id/session";
 const PKCE_KEY = "21id:pkce";
 const SESSION_KEY = "21id:session";
 const RENEWED_KEY = "21id:renewed";
+const VISITOR_KEY = "21id:visitor";
 const DEFAULT_SCOPE = "openid profile";
 /** A session about to end is not worth starting a page with. */
 const EXPIRY_MARGIN = 30_000;
 
 export type Theme = "light" | "dark";
 export interface Launch {
-  /** Signed launch data: verify it on your server, never trust it in the browser. */
+  /**
+   * Signed launch data: verify it on your server, never trust it in the browser. Empty when the app
+   * opens without sign-in: 21ID gives it only after `open().signIn()`.
+   */
   data: string;
   theme: Theme;
   lang: string;
@@ -31,6 +35,8 @@ const post = (message: object) => {
 };
 
 let current: Launch | null = null;
+/** 2 once 21ID has opened the app without launch data. */
+let protocol = 1;
 
 /** Theme given by 21ID, or the system preference outside it. */
 export function theme(): Theme {
@@ -49,7 +55,8 @@ function handshake(type: "21id:ready" | "21id:refresh-launch", timeout: number):
     const listen = (event: MessageEvent) => {
       if (event.source !== window.parent || event.origin !== origin || event.data?.type !== "21id:launch") return;
       const { data, theme, lang, safeArea } = event.data;
-      current = { data, theme, lang, safeArea };
+      protocol = event.data.protocol === 2 ? 2 : 1;
+      current = { data: data ?? "", theme, lang, safeArea };
       done(current);
     };
     const timer = setTimeout(done, timeout, null);
@@ -65,6 +72,35 @@ export function launch(options: { timeout?: number } = {}): Promise<Launch | nul
   // Only a framed page has an answer worth remembering.
   return framed() ? (launching ??= handshake("21id:ready", options.timeout ?? 3000)) : Promise.resolve(null);
 }
+
+/**
+ * Asks 21ID to sign the student in; null when they decline. With `resume` nothing is shown and it
+ * succeeds only for a student who has already agreed.
+ */
+function askPortal(resume: boolean, reason?: string): Promise<string | null> {
+  const origin = portal();
+  const id = random();
+  return new Promise((resolve) => {
+    const done = (data: string | null) => {
+      clearTimeout(timer);
+      window.removeEventListener("message", listen);
+      resolve(data);
+    };
+    const listen = (event: MessageEvent) => {
+      if (event.source !== window.parent || event.origin !== origin || event.data?.id !== id) return;
+      if (event.data.type === "21id:signed-in" && typeof event.data.data === "string") done(event.data.data);
+      else if (event.data.type === "21id:sign-in-declined") done(null);
+    };
+    // A student reading the consent screen takes as long as they like; a silent resume does not.
+    const timer = resume ? setTimeout(done, 5000, null) : undefined;
+    window.addEventListener("message", listen);
+    post({ type: "21id:sign-in", id, resume, ...(reason && { reason: [...reason].slice(0, 120).join("") }) });
+  });
+}
+
+/** Launch data again: each can be used once. */
+const newLaunchData = async (resume: boolean) =>
+  protocol === 2 ? askPortal(resume) : ((await handshake("21id:refresh-launch", 3000))?.data ?? null);
 
 export const close = () => post({ type: "21id:close" });
 
@@ -234,6 +270,39 @@ function restore<U>(scope: string): Kept<U> | null {
   return null;
 }
 
+async function exchange<U>(body: object): Promise<Exchange<U>> {
+  const response = await fetch(SESSION_PATH, {
+    method: "POST",
+    headers: { "content-type": "application/json" },
+    body: JSON.stringify(body),
+  });
+  if (!response.ok) throw new Error(`Sign-in failed (${response.status})`);
+  return (await response.json()) as Exchange<U>;
+}
+
+/** The address of an `/api` call, which must not carry the session elsewhere. */
+function ownUrl(path: string, caller: string): URL {
+  const url = new URL(path, location.href);
+  if (url.origin !== location.origin) throw new Error(`${caller}().fetch is for your own API only`);
+  return url;
+}
+
+/**
+ * One step of "Sign in with 21ID" on a direct visit, ending in the app session of this tab. Null
+ * while the browser is leaving.
+ */
+async function directSignIn<U>(scope: string): Promise<Exchange<U> | null> {
+  const { appId } = (await (await fetch(SESSION_PATH)).json()) as { appId: string };
+  const tokens = await signIn({ clientId: appId, scope });
+  if (!tokens) return null;
+  const opened = await exchange<U>({ access_token: tokens.accessToken });
+  sessionStorage.setItem(SESSION_KEY, JSON.stringify({ ...opened, scope: tokens.scope }));
+  return opened;
+}
+
+/** The browser is on its way back from the sign-in page. */
+const returning = () => Boolean(sessionStorage.getItem(PKCE_KEY)) && /[?&](code|error)=/.test(location.search);
+
 /** Longest `image` that `messages.send` and `moderated.submit` accept, in base64 characters. */
 export const IMAGE_LIMIT = 700_000;
 /** The platform stores nothing larger. */
@@ -299,41 +368,26 @@ export async function connect<U = Connection["user"]>(
     location.replace(dev);
     return null;
   }
-  const exchange = async (body: object) => {
-    const response = await fetch(SESSION_PATH, {
-      method: "POST",
-      headers: { "content-type": "application/json" },
-      body: JSON.stringify(body),
-    });
-    if (!response.ok) throw new Error(`Sign-in failed (${response.status})`);
-    return (await response.json()) as Exchange<U>;
-  };
-
   let renew: () => Promise<Exchange<U> | null>;
   let accepted = () => {};
   let opened: Exchange<U>;
   const launched = await launch();
   if (launched) {
-    opened = await exchange({ launch_data: launched.data });
+    // `connect()` means a signed-in app, so one that opens without sign-in is asked for at once.
+    const data = launched.data || (await askPortal(false));
+    if (!data) throw new Error("Sign-in declined");
+    opened = await exchange<U>({ launch_data: data });
     // Launch data is single-use: ask the portal for new data before signing in again.
     renew = async () => {
-      const next = await handshake("21id:refresh-launch", 3000);
-      return next && exchange({ launch_data: next.data });
+      const next = await newLaunchData(true);
+      return next ? exchange<U>({ launch_data: next }) : null;
     };
   } else {
     const { scope = DEFAULT_SCOPE } = options;
-    const start = async () => {
-      const { appId } = (await (await fetch(SESSION_PATH)).json()) as { appId: string };
-      return signIn({ clientId: appId, scope });
-    };
-    const kept = sessionStorage.getItem(PKCE_KEY) && /[?&](code|error)=/.test(location.search) ? null : restore<U>(scope);
-    if (kept) opened = kept;
-    else {
-      const tokens = await start();
-      if (!tokens) return null;
-      opened = await exchange({ access_token: tokens.accessToken });
-      sessionStorage.setItem(SESSION_KEY, JSON.stringify({ ...opened, scope: tokens.scope }));
-    }
+    const kept = returning() ? null : restore<U>(scope);
+    const signed = kept ?? (await directSignIn<U>(scope));
+    if (!signed) return null;
+    opened = signed;
     accepted = () => sessionStorage.removeItem(RENEWED_KEY);
     let renewing: Promise<null> | undefined;
     // Requests refused together leave the page once: a second start would replace the first one's state.
@@ -343,15 +397,14 @@ export async function connect<U = Connection["user"]>(
         // The last renewal brought a session that was never accepted: another would only loop.
         if (sessionStorage.getItem(RENEWED_KEY)) return null;
         sessionStorage.setItem(RENEWED_KEY, "1");
-        await start();
+        await directSignIn(scope);
         return null;
       })());
   }
 
   let { session, user } = opened;
   const send = (path: string, init?: RequestInit) => {
-    const url = new URL(path, location.href);
-    if (url.origin !== location.origin) throw new Error("connect().fetch is for your own API only");
+    const url = ownUrl(path, "connect");
     const headers = new Headers(init?.headers);
     headers.set("authorization", `Bearer ${session}`);
     return fetch(url, { ...init, headers });
@@ -366,6 +419,139 @@ export async function connect<U = Connection["user"]>(
       if (!next) return response;
       session = next.session;
       return send(path, init);
+    },
+  };
+}
+
+export interface App<U = Connection["user"]> {
+  /**
+   * A random id of this browser for this app, signed in or not. It is not derived from the account
+   * and anyone can send any value: never proof of who someone is.
+   */
+  readonly visitor: { id: string };
+  /** Null until the student signs in. */
+  readonly user: U | null;
+  /**
+   * Call it from a button, at the moment something needs the student. Null: they declined, or the
+   * page is leaving for sign-in, so keep anything they typed in `sessionStorage` first.
+   * `reason` (at most 120 characters) is shown by 21ID as your app's words.
+   */
+  signIn(options?: { reason?: string }): Promise<U | null>;
+  /** Forgets the session of this page and tab; the student stays signed in to 21ID. */
+  signOut(): void;
+  /**
+   * `fetch` for your own `/api/*`: sends `x-21id-visitor`, and the session when there is one. It
+   * never starts a sign-in. A session that ended is renewed without showing anything where
+   * possible; otherwise `user` becomes null and the 401 comes back.
+   */
+  fetch(path: string, init?: RequestInit): Promise<Response>;
+  /** Called when the student signs in or out; returns the function that stops it. */
+  onUser(listener: (user: U | null) => void): () => void;
+}
+
+const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+function visitorId(): string {
+  try {
+    let id = localStorage.getItem(VISITOR_KEY);
+    if (!id || !UUID.test(id)) localStorage.setItem(VISITOR_KEY, (id = crypto.randomUUID()));
+    return id;
+  } catch {
+    // Storage is blocked: a new visitor on every load.
+    return crypto.randomUUID();
+  }
+}
+
+/**
+ * Opens the app for anyone; `user` is filled when 21ID or this tab already knows the student.
+ * It never shows a consent screen and never leaves the page: only `signIn()` does.
+ * Needs `handleSession` in the server.
+ */
+export async function open<U = Connection["user"]>(
+  options: {
+    /** Permissions asked on a direct visit; inside 21ID the portal asks for those of the app. */
+    scope?: string;
+    /** Sign in a student who has already agreed to the app's permissions, showing nothing. */
+    resume?: boolean;
+  } = {},
+): Promise<App<U>> {
+  const dev = devPortal();
+  if (dev && !framed()) {
+    location.replace(dev);
+    return new Promise(() => {});
+  }
+  const { scope = DEFAULT_SCOPE } = options;
+  const visitor = { id: visitorId() };
+  const listeners = new Set<(user: U | null) => void>();
+  let session: string | null = null;
+  let user: U | null = null;
+  /** Moves on at sign-out, so that a renewal under way does not sign back in. */
+  let epoch = 0;
+
+  const become = (next: Exchange<U> | null) => {
+    const before = (user as { sub?: string } | null)?.sub;
+    session = next?.session ?? null;
+    user = next?.user ?? null;
+    if ((user as { sub?: string } | null)?.sub !== before) for (const listener of listeners) listener(user);
+  };
+  const fromData = async (data: string | null) => (data ? exchange<U>({ launch_data: data }) : null);
+
+  const launched = await launch();
+  // Whatever fails here leaves a visitor: the app still opens, and `signIn()` reports the error.
+  try {
+    if (launched) become(await fromData(launched.data || (options.resume ? await askPortal(true) : null)));
+    else become(returning() ? await directSignIn<U>(scope) : restore<U>(scope));
+  } catch {}
+
+  let signing: Promise<U | null> | undefined;
+  const enter = async (reason?: string): Promise<U | null> => {
+    const at = epoch;
+    const next = launched
+      ? await fromData(protocol === 2 ? await askPortal(false, reason) : await newLaunchData(false))
+      : (restore<U>(scope) ?? (await directSignIn<U>(scope)));
+    if (next && at === epoch) become(next);
+    return user;
+  };
+
+  let renewing: Promise<void> | undefined;
+  /** The session was refused: get another without showing anything, or be a visitor again. */
+  const renew = async () => {
+    const at = epoch;
+    let next: Exchange<U> | null = null;
+    if (launched) next = await newLaunchData(true).then(fromData).catch(() => null);
+    else sessionStorage.removeItem(SESSION_KEY);
+    if (at === epoch) become(next);
+  };
+
+  return {
+    visitor,
+    get user() {
+      return user;
+    },
+    signIn: ({ reason } = {}) => (user ? Promise.resolve(user) : (signing ??= enter(reason).finally(() => (signing = undefined)))),
+    signOut() {
+      epoch++;
+      sessionStorage.removeItem(SESSION_KEY);
+      become(null);
+    },
+    async fetch(path, init) {
+      const url = ownUrl(path, "open");
+      const send = (token: string | null) => {
+        const headers = new Headers(init?.headers);
+        headers.set("x-21id-visitor", visitor.id);
+        if (token) headers.set("authorization", `Bearer ${token}`);
+        return fetch(url, { ...init, headers });
+      };
+      const used = session;
+      const response = await send(used);
+      if (response.status !== 401 || !used) return response;
+      // Requests refused together renew once; one that comes late finds the new session.
+      if (session === used) await (renewing ??= renew().finally(() => (renewing = undefined)));
+      return session && session !== used ? send(session) : response;
+    },
+    onUser(listener) {
+      listeners.add(listener);
+      return () => void listeners.delete(listener);
     },
   };
 }

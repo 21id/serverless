@@ -1,5 +1,5 @@
 /** The AI API of 21ID for a signed-in student, in the OpenAI format. Needs the permission `ai:use`. */
-import { RpcError, type Session } from "./server.ts";
+import { Api21Error, RpcError, type Session } from "./server.ts";
 
 const PUBLIC_URL = "https://app.21id.uz/api/v1/ai";
 const env = (name: string) => globalThis.process?.env?.[name];
@@ -91,7 +91,7 @@ async function* parts(body: ReadableStream<Uint8Array>): AsyncGenerator<AiChunk,
  * `RpcError`s: `student_limit`, `app_budget` and `ai_budget` come with `retryAfter`.
  */
 export function ai(me: Session | null): Ai {
-  if (!me) throw new RpcError("unauthenticated", "Sign in first", 401);
+  if (!me) throw new Api21Error("unauthenticated", "Sign in first", 401);
   // An app that 21ID hosts asks its host, which knows the app by the token of its container.
   const hosted = env("TWENTYONE_AI_URL");
   const baseURL = hosted ?? PUBLIC_URL;

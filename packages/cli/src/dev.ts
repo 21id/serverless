@@ -2,6 +2,7 @@ import { watch, type FSWatcher } from "node:fs";
 import { lstat, readdir } from "node:fs/promises";
 import { join, relative, sep } from "node:path";
 import { verifyLaunch } from "@21id/app/server";
+import { has } from "@21id/host/compatibility";
 import { AppStore } from "@21id/host/store";
 import { serveWidget } from "@21id/host/widgets";
 import { COMPILED } from "./assets.ts";
@@ -55,24 +56,47 @@ async function snapshot(dir: string, prefix = ""): Promise<string> {
   return seen;
 }
 
-const shell = (appUrl: string, name: string) => `<!doctype html>
+/** `optional`: the project's compatibility date opens the app without sign-in. */
+const shell = (appUrl: string, name: string, optional: boolean) => `<!doctype html>
 <html lang="en"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
 <title>21ID dev: ${name}</title>
 <style>:root{color-scheme:light dark}html,body{margin:0;height:100%;font:14px system-ui}body{display:flex;flex-direction:column}
 header{display:flex;gap:12px;align-items:center;padding:8px 12px;border-bottom:1px solid #8884}
-header button{font:inherit}iframe{flex:1;border:0;width:100%}pre{margin:0;padding:12px;color:light-dark(#8f1f33,#ffc1c9);white-space:pre-wrap}</style></head>
-<body><header><button id="close" title="Close">(x)</button><strong>${name}</strong><span>local dev, fake student</span></header>
+header{flex-wrap:wrap}header button{font:inherit}iframe{flex:1;border:0;width:100%}pre{margin:0;padding:12px;color:light-dark(#8f1f33,#ffc1c9);white-space:pre-wrap}</style></head>
+<body><header><button id="close" title="Close">(x)</button><strong>${name}</strong><span>local dev, fake student</span><label title="Opens without sign-in, as on the coming platform"><input type="checkbox" id="next"> New 21ID</label></header>
 <pre id="error" hidden></pre>
 <iframe id="app" src="${appUrl}" sandbox="allow-scripts allow-same-origin allow-forms allow-popups" allow="" referrerpolicy="no-referrer"></iframe>
 <script>
 const frame = document.getElementById("app"), origin = ${JSON.stringify(appUrl)};
+// Two generations of the portal: today's sends launch data at once, the new one only when asked.
+const next = document.getElementById("next"), agreed = "agreed:" + ${JSON.stringify(name)};
+// The project's compatibility date decides, until the box is ticked the other way.
+const byDate = ${optional}, choice = "next:" + ${JSON.stringify(name)};
+next.checked = (localStorage.getItem(choice) ?? (byDate ? "1" : "0")) === "1";
+const tellServer = () => fetch("/__dev/generation", { method: "POST", body: next.checked ? "new" : "old" });
+tellServer();
+next.onchange = async () => {
+  next.checked === byDate ? localStorage.removeItem(choice) : localStorage.setItem(choice, next.checked ? "1" : "0");
+  localStorage.removeItem(agreed);
+  await tellServer();
+  frame.src = origin;
+};
+const send = (message) => frame.contentWindow.postMessage(message, origin);
+const launchData = async () => (await (await fetch("/__dev/launch")).json()).data;
 addEventListener("message", async (event) => {
   if (event.source !== frame.contentWindow || event.origin !== origin) return;
-  const { type, url } = event.data || {};
+  const { type, url, id, resume, reason } = event.data || {};
   if (type === "21id:ready" || type === "21id:refresh-launch") {
-    const { data } = await (await fetch("/__dev/launch")).json();
     const theme = matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light";
-    frame.contentWindow.postMessage({ type: "21id:launch", data, theme, lang: "en", safeArea: { top: 0, right: 0, bottom: 0, left: 0 } }, origin);
+    const opening = next.checked ? { protocol: 2 } : { data: await launchData() };
+    send({ type: "21id:launch", ...opening, theme, lang: "en", safeArea: { top: 0, right: 0, bottom: 0, left: 0 } });
+  } else if (type === "21id:sign-in" && next.checked) {
+    const known = localStorage.getItem(agreed) === "1";
+    const words = typeof reason === "string" ? "\\n\\nThe app says: " + reason.slice(0, 120) : "";
+    if (!known && (resume || !confirm("Sign in to this app with 21ID?" + words)))
+      return send({ type: "21id:sign-in-declined", id, code: resume ? "consent_needed" : "declined" });
+    localStorage.setItem(agreed, "1");
+    send({ type: "21id:signed-in", id, data: await launchData() });
   } else if (type === "21id:close") frame.remove();
   else if (type === "21id:open-link" && /^https:/.test(url) && confirm("Open " + url + "?")) open(url, "_blank", "noopener,noreferrer");
 });
@@ -226,6 +250,9 @@ export async function startDev(
   }
 
   let portalUrl = "";
+  /** The switch of the portal page. Today's platform drops every `x-21id-*` header of a browser. */
+  const optional = has(config, "optional_sign_in");
+  let newPortal = optional;
   const publicDir = join(dir, ".21id", "out", "public");
 
   const app = Bun.serve({
@@ -240,7 +267,7 @@ export async function startDev(
       if (url.pathname.startsWith("/api/")) {
         if (!childUrl) return new Response("The app server is not running", { status: 503 });
         const headers = new Headers(request.headers);
-        for (const name of [...headers.keys()]) if (name.startsWith("x-21id-")) headers.delete(name);
+        for (const name of [...headers.keys()]) if (name.startsWith("x-21id-") && !(newPortal && name === "x-21id-visitor")) headers.delete(name);
         return fetch(new URL(url.pathname + url.search, childUrl), {
           method: request.method,
           headers,
@@ -278,7 +305,7 @@ export async function startDev(
       const url = new URL(request.url);
       // Refuse other host names: a website must not reach the dev portal by DNS rebinding.
       if (url.origin !== portalUrl) return new Response(null, { status: 403 });
-      if (url.pathname === "/") return new Response(shell(appUrl, config.slug), { headers: { "content-type": "text/html; charset=utf-8" } });
+      if (url.pathname === "/") return new Response(shell(appUrl, config.slug, optional), { headers: { "content-type": "text/html; charset=utf-8" } });
       if (url.pathname === "/widgets") return new Response(widgetPage(appUrl, (config.widgets ?? []) as any), { headers: { "content-type": "text/html; charset=utf-8" } });
       if (url.pathname === "/__dev/widget-data") {
         const widget = config.widgets?.find((w) => w.key === url.searchParams.get("key"));
@@ -293,6 +320,10 @@ export async function startDev(
         } finally {
           sessions.delete(session);
         }
+      }
+      if (url.pathname === "/__dev/generation" && request.method === "POST") {
+        newPortal = (await request.text()) === "new";
+        return new Response(null, { status: 204 });
       }
       if (url.pathname === "/__dev/launch") return Response.json({ data: await launchData() });
       if (url.pathname === "/__dev/events") {

@@ -19,7 +19,7 @@ const INDEX = `<!doctype html>
   </head>
   <body>
     <main>
-      <h1 id="hello">Signing in…</h1>
+      <h1 id="hello">Hello!</h1>
       <p id="count"></p>
       <button id="visit" disabled>Count my visit</button>
     </main>
@@ -28,26 +28,33 @@ const INDEX = `<!doctype html>
 </html>
 `;
 
-const MAIN = `import { connect } from "@21id/app/client";
+const MAIN = `import { open } from "@21id/app/client";
 
 const hello = document.querySelector("#hello")!;
 const count = document.querySelector("#count")!;
 const button = document.querySelector<HTMLButtonElement>("#visit")!;
 
-try {
-  const app = await connect();
-  if (app) {
-    hello.textContent = \`Hello, \${app.user.nickname}!\`;
+// Opens for anyone; a student who already agreed is signed in without being asked.
+const app = await open({ resume: true });
+const greet = () => (hello.textContent = app.user ? \`Hello, \${app.user.nickname}!\` : "Hello!");
+app.onUser(greet);
+greet();
+
+button.disabled = false;
+button.onclick = async () => {
+  button.disabled = true;
+  try {
+    // Asked at the moment of use. On your own domain the page leaves here and comes back signed in.
+    if (!(await app.signIn({ reason: "To count your visits" }))) return;
+    const response = await app.fetch("/api/visits", { method: "POST" });
+    const { visits } = await response.json();
+    count.textContent = \`Visits: \${visits}\`;
+  } catch (error) {
+    count.textContent = (error as Error).message;
+  } finally {
     button.disabled = false;
-    button.onclick = async () => {
-      const response = await app.fetch("/api/visits", { method: "POST" });
-      const { visits } = await response.json();
-      count.textContent = \`Visits: \${visits}\`;
-    };
   }
-} catch (error) {
-  hello.textContent = (error as Error).message;
-}
+};
 `;
 
 const SERVER = `import { db, handleSession, session } from "@21id/app/server";
