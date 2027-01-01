@@ -167,7 +167,7 @@ Set the same `VERSION` in `.env`. To roll back, set `VERSION` to the previous va
 `docker compose up -d --no-build`. Keep the previous image until the new one is checked. The host
 removes app containers it finds at start; they are recreated on the next request.
 
-Developers roll back their own app with `21id rollback` (five versions are kept).
+Developers roll back their own app with `21id rollback` (twenty versions are kept; when the owner's disk quota is full, the oldest beyond five make room).
 
 Keep gVisor and Docker patched: `sudo apt-get update && sudo apt-get install --only-upgrade runsc`.
 

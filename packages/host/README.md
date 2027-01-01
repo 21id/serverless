@@ -35,3 +35,17 @@ call this only for an app that will not come back.
 Not covered: backups (see [deploy/README.md](../../deploy/README.md#erased-apps)), logs of Docker and
 Caddy, certificates for custom domains, and data an app sent elsewhere. web-app should stop listing
 the app; the host ignores it either way.
+
+## Compatibility dates
+
+`src/compatibility.ts` lists the platform changes an app opts into with `compatibility_date` and
+`compatibility_flags` in `21id.json`; web-app keeps the same list in `web21/compatibility.py`. Both are
+stored with each release and come back with a rollback. Ask `has(release, "<flag>")`, nothing else.
+
+- `optional_sign_in` (2027-01-01): the app opens without sign-in, and its server gets `x-21id-visitor`.
+- `streaming_answers` (2027-01-01): a `text/event-stream` answer is passed on as it is written, up to
+  120 seconds and 5 MB. Headers must come within 10 seconds, like every other answer. At most 10 per app
+  and 40 in all, apart from ordinary calls.
+
+`POST /ai/chat/completions` and `GET /ai/models` on the internal port pass AI calls of app servers on to
+web-app. The key is `<container token>.<student session>`.

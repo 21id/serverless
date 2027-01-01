@@ -1,12 +1,13 @@
 import { mkdirSync, statfsSync } from "node:fs";
 import { join } from "node:path";
+import { DEFAULT_DATE, has } from "./compatibility.ts";
 import { errorResponse, RpcError } from "./errors.ts";
 import { blockList, startEgress, type EgressOptions } from "./egress.ts";
-import { bearer, forwardHeaders, readJsonBody, readLimited, sameSecret } from "./http.ts";
+import { bearer, forwardHeaders, readJsonBody, readLimited, sameSecret, visitorId } from "./http.ts";
 import { addressKey, concurrency, gate, rateLimiter } from "./limits.ts";
 import { PREVIEW_COOKIE, PREVIEW_PARAM, previewExpiry } from "./preview.ts";
 import { erasedError, Releases } from "./releases.ts";
-import { DOCS_ORIGIN, PORTAL_ORIGIN, retryPage, serveStatic, staticHeaders } from "./static.ts";
+import { DOCS_ORIGIN, passOn, PORTAL_ORIGIN, retryPage, serveStatic, staticHeaders } from "./static.ts";
 import { AppStore, type Store } from "./store.ts";
 import { Supervisor, type Runner } from "./supervisor.ts";
 import { ARCHIVE_LIMITS } from "./tar.ts";
@@ -19,6 +20,10 @@ export type { HostedApp, WebApp } from "./webapp.ts";
 const API_BODY = 1024 * 1024;
 const API_RESPONSE = 5 * 1024 * 1024;
 const RPC_BODY = 2 * 1024 * 1024;
+/** Images are at most 5 MB, which base64 makes a third longer. */
+const AI_BODY = 8 * 1024 * 1024;
+/** A streamed answer, counted from the start of the request. */
+const STREAM_MS = 120_000;
 
 export interface HostOptions {
   dataDir: string;
@@ -43,6 +48,8 @@ export interface HostOptions {
   maxRunning?: number;
   idleMs?: number;
   apiTimeoutMs?: number;
+  /** The whole time a text/event-stream answer may take. */
+  streamTimeoutMs?: number;
   widgetTimeoutMs?: number;
   /** Extra certificate authority for external backends; tests only. */
   externalCa?: string;
@@ -99,6 +106,7 @@ export async function startHost(options: HostOptions) {
         TWENTYONE_APP_ID: appId,
         TWENTYONE_RPC_URL: `http://${at(ports.internal)}/rpc`,
         TWENTYONE_RPC_TOKEN: token,
+        TWENTYONE_AI_URL: `http://${at(ports.internal)}/ai`,
         HTTP_PROXY: proxy,
         HTTPS_PROXY: proxy,
         NO_PROXY: containerHost,
@@ -132,6 +140,20 @@ export async function startHost(options: HostOptions) {
     apps = nextApps;
     names = nextNames;
     loaded = true;
+    await Promise.all(items.map(report));
+  }
+
+  /** Tells web-app which release is live. Repeated by every refresh until it knows, so a lost message heals. */
+  async function report(app: HostedApp) {
+    // Absent: an older web-app that knows nothing of releases.
+    if (app.release === undefined) return;
+    const live = releases.active(app.id);
+    if (!live) return;
+    const { version, compatibility_date = DEFAULT_DATE, compatibility_flags = [] } = live;
+    const known = app.release;
+    if (known?.version === version && known.compatibility_date === compatibility_date && known.compatibility_flags?.join() === compatibility_flags.join()) return;
+    const release = { version, compatibility_date, compatibility_flags };
+    await web.release({ app_id: app.id, ...release }).then(() => void (app.release = release), warn(`release of ${app.id}`));
   }
 
   // Requests arriving during a restart wait: first for old containers to be removed, then for the app list.
@@ -156,27 +178,52 @@ export async function startHost(options: HostOptions) {
   const hold = concurrency();
   const requests = new Map<string, { day: number; count: number }>();
 
-  async function invoke(app: HostedApp, path: string, init: { method: string; headers: Headers; body?: Uint8Array<ArrayBuffer> }, timeoutMs: number) {
+  interface Init {
+    method: string;
+    headers: Headers;
+    body?: Uint8Array<ArrayBuffer>;
+  }
+
+  /** `stream` asks for the places of a long answer; without it every answer is read whole first. */
+  async function invoke(app: HostedApp, path: string, init: Init, timeoutMs: number, stream?: () => () => void) {
     const dir = releases.activeDir(app.id);
     if (!dir || !(await Bun.file(join(dir, "server.js")).exists())) throw new RpcError(404, "not_found", "This app has no server");
     // Checked with nothing awaited before the container is asked for: an erase cannot slip in between.
     if (releases.erased(app.id)) throw new RpcError(404, "not_found", "Unknown application");
-    return supervisor.with(app.id, tenant(app), async (address) => {
+    const { address, release } = await supervisor.hold(app.id, tenant(app));
+    const began = Date.now();
+    const abort = new AbortController();
+    const late = (ms: number, then = () => {}) => setTimeout(() => (abort.abort(new DOMException("Too late", "TimeoutError")), then()), ms);
+    let timer = late(timeoutMs);
+    let live = false;
+    try {
       let response: Response;
-      let body: Uint8Array<ArrayBuffer>;
+      let body: Uint8Array<ArrayBuffer> | ReadableStream<Uint8Array>;
       try {
         response = await fetch(`http://${address}${path}`, {
           method: init.method,
           headers: init.headers,
           body: init.method === "GET" || init.method === "HEAD" ? undefined : init.body,
           redirect: "manual",
-          signal: AbortSignal.timeout(timeoutMs),
+          signal: abort.signal,
           proxy: "",
           decompress: false,
         });
-        body = await readLimited(response, API_RESPONSE);
+        if (stream && response.ok && response.body && init.method !== "HEAD" && /^text\/event-stream\b/i.test(response.headers.get("content-type") ?? "")) {
+          const leave = stream();
+          live = true;
+          clearTimeout(timer);
+          const end = () => {
+            clearTimeout(timer);
+            abort.abort();
+            leave();
+            release();
+          };
+          timer = late(Math.max((options.streamTimeoutMs ?? STREAM_MS) - (Date.now() - began), 0), end);
+          body = passOn(response.body, API_RESPONSE, end);
+        } else body = await readLimited(response, API_RESPONSE);
       } catch (error) {
-        if (error instanceof RpcError) throw new RpcError(502, "response_too_large", "The app answered with too much data");
+        if (error instanceof RpcError) throw error.code === "too_large" ? new RpcError(502, "response_too_large", "The app answered with too much data") : error;
         if ((error as Error).name === "TimeoutError") throw new RpcError(504, "timeout", "The app did not answer in time");
         throw new RpcError(502, "app_failed", "The app failed to answer");
       }
@@ -188,7 +235,13 @@ export async function startHost(options: HostOptions) {
       headers.set("x-content-type-options", "nosniff");
       const empty = response.status === 204 || response.status === 304 || init.method === "HEAD";
       return new Response(empty ? null : body, { status: response.status, headers });
-    });
+    } finally {
+      if (!live) {
+        clearTimeout(timer);
+        abort.abort();
+        release();
+      }
+    }
   }
 
   async function api(app: HostedApp, host: string, request: Request, url: URL, ip: string): Promise<Response> {
@@ -213,6 +266,9 @@ export async function startHost(options: HostOptions) {
     try {
       const body = await readLimited(request, API_BODY);
       const headers = forwardHeaders(request.headers);
+      const live = releases.active(app.id);
+      const visitor = has(live, "optional_sign_in") && visitorId(request.headers);
+      if (visitor) headers.set("x-21id-visitor", visitor);
       // Neither the preview token nor a cookie a neighbour app could have set reaches the app.
       const cookies = (headers.get("cookie") ?? "")
         .split(/;\s*/)
@@ -226,7 +282,16 @@ export async function startHost(options: HostOptions) {
       const day = Math.floor(now() / 86_400_000);
       const used = requests.get(app.id);
       requests.set(app.id, { day, count: used?.day === day ? used.count + 1 : 1 });
-      return await invoke(app, url.pathname + url.search, { method: request.method, headers, body }, options.apiTimeoutMs ?? 10_000);
+      // Long answers have places of their own, so they never take those of ordinary calls.
+      const stream = () => {
+        const mine = hold(`stream ${app.id}`, 10);
+        const all = mine && hold("stream", 40);
+        if (all) return () => (mine(), all());
+        mine?.();
+        throw busy;
+      };
+      const path = url.pathname + url.search;
+      return await invoke(app, path, { method: request.method, headers, body }, options.apiTimeoutMs ?? 10_000, has(live, "streaming_answers") ? stream : undefined);
     } finally {
       own();
       total();
@@ -327,14 +392,31 @@ export async function startHost(options: HostOptions) {
   async function inspect(appId: string, resource: "deployments" | "rollback" | "logs" | "usage", request: Request, url: URL): Promise<Response> {
     if (resource === "deployments") {
       const state = releases.state(appId);
-      return Response.json({ items: state.versions.map((v) => ({ ...v, source: v.source === true, active: v.version === state.active })).reverse() });
+      const ids = [...new Set(state.versions.map((v) => v.by))];
+      // Without web-app the list still opens, with ids only.
+      const names: Record<string, string> = ids.length ? await web.people(appId, ids).catch(() => ({})) : {};
+      return Response.json({
+        items: state.versions
+          .map((v) => ({
+            ...v,
+            compatibility_date: v.compatibility_date ?? DEFAULT_DATE,
+            compatibility_flags: v.compatibility_flags ?? [],
+            by_name: names[v.by] ?? null,
+            source: v.source === true,
+            active: v.version === state.active,
+          }))
+          .reverse(),
+      });
     }
     if (resource === "rollback") {
       const { version } = await readJsonBody(request, 1024);
       if (version !== undefined && !Number.isInteger(version)) throw new RpcError(422, "invalid_params", "version must be a number");
       const active = releases.rollback(appId, version as number | undefined);
       await supervisor.stop(appId);
-      return Response.json({ version: active });
+      const app = apps.get(appId);
+      if (app) await report(app);
+      const { compatibility_date = DEFAULT_DATE } = releases.active(appId) ?? {};
+      return Response.json({ version: active, compatibility_date });
     }
     if (resource === "logs") {
       const limit = Math.min(Math.max(Math.trunc(Number(url.searchParams.get("limit"))) || 1000, 1), 1000);
@@ -429,7 +511,14 @@ export async function startHost(options: HostOptions) {
         const { db_bytes, kv_bytes } = await store.sizes(app.id);
         used += releases.diskBytes(app.id) + db_bytes + kv_bytes;
       }
-      if (used > (options.ownerBytes ?? 500 * 1024 * 1024)) {
+      const allowed = options.ownerBytes ?? 500 * 1024 * 1024;
+      // Old versions of this app make room before a deploy is refused; the list is fresh, so pins are known.
+      if (used > allowed && (await refresh().then(() => apps.has(appId), () => false))) {
+        const before = releases.diskBytes(appId);
+        releases.makeRoom(appId, used - allowed, apps.get(appId)?.pinned_deployments ?? []);
+        used -= before - releases.diskBytes(appId);
+      }
+      if (used > allowed) {
         throw new RpcError(413, "quota_exceeded", "Your applications use all the disk space allowed to one owner");
       }
       const archive = await readLimited(request, ARCHIVE_LIMITS.archive);
@@ -446,7 +535,7 @@ export async function startHost(options: HostOptions) {
       await refresh().catch(() => {});
       const slug = apps.get(appId)?.slug;
       return Response.json(
-        { version: version.version, created_at: version.created_at, size: version.size, active: true, url: slug && !external ? `https://${slug}.${appsDomain}/` : null, widgets: widgets.map((w) => w.key), ...(widgets.length && unregistered && { widgets_error: unregistered }) },
+        { version: version.version, created_at: version.created_at, size: version.size, active: true, compatibility_date: version.compatibility_date, url: slug && !external ? `https://${slug}.${appsDomain}/` : null, widgets: widgets.map((w) => w.key), ...(widgets.length && unregistered && { widgets_error: unregistered }) },
         { status: 201 },
       );
     } finally {
@@ -621,6 +710,8 @@ export async function startHost(options: HostOptions) {
 
   // What containers may call. The app is always the one the token was issued to.
   async function internal(request: Request): Promise<Response> {
+    const path = /^\/ai\/(chat\/completions|models)$/.exec(new URL(request.url).pathname)?.[1];
+    if (path) return ai(request, path);
     const appId = supervisor.appOf(bearer(request));
     if (!appId) throw new RpcError(401, "invalid_token", "Unknown container token");
     // Checked before the body is read, so a flood costs no memory.
@@ -632,6 +723,52 @@ export async function startHost(options: HostOptions) {
       return await serveContainer(appId, request);
     } finally {
       release();
+    }
+  }
+
+  /**
+   * The AI API for app servers, which cannot reach our public address. The key is the container's
+   * own token and the student's session, so a session alone opens nothing here; web-app decides the rest.
+   */
+  async function ai(request: Request, path: string): Promise<Response> {
+    const [, token = "", session = ""] = /^([\w-]+)\.([\w-]+)$/.exec(bearer(request)) ?? [];
+    const appId = supervisor.appOf(token);
+    if (!appId) throw new RpcError(401, "invalid_token", "Use the apiKey of ai(me)");
+    if (request.method !== (path === "models" ? "GET" : "POST")) throw new RpcError(405, "method_not_allowed", "Method not allowed");
+    const tooMany = new RpcError(429, "rate_limited", "Too many calls from this app", { retry_after: 1 });
+    if (!allow(`rpc ${appId}`, options.rpcPerMinute ?? 1200)) throw tooMany;
+    const own = hold(`ai ${appId}`, 8);
+    const total = own && hold("ai", 24);
+    if (!total) {
+      own?.();
+      throw tooMany;
+    }
+    const abort = new AbortController();
+    const timer = setTimeout(() => end(), (options.streamTimeoutMs ?? STREAM_MS) + 5_000);
+    let ended = false;
+    const end = () => {
+      if (ended) return;
+      ended = true;
+      clearTimeout(timer);
+      abort.abort();
+      own();
+      total();
+    };
+    request.signal.addEventListener("abort", end);
+    try {
+      const body = request.method === "POST" ? await readLimited(request, AI_BODY) : undefined;
+      const answer = await web.ai(path, session, request.headers.get("21id-version"), body, abort.signal);
+      const headers = new Headers({ "cache-control": "no-store" });
+      for (const name of ["content-type", "retry-after", "21id-version"]) {
+        const value = answer.headers.get(name);
+        if (value) headers.set(name, value);
+      }
+      if (!answer.body) end();
+      return new Response(answer.body && passOn(answer.body, API_RESPONSE, end), { status: answer.status, headers });
+    } catch (error) {
+      end();
+      if (error instanceof RpcError) throw error;
+      throw new RpcError(503, "ai_unavailable", "AI is unavailable", { retry_after: 10 });
     }
   }
 
@@ -691,7 +828,7 @@ export async function startHost(options: HostOptions) {
   let release!: () => void;
   booted = new Promise<void>((resolve) => (release = resolve));
   const publicServer = serve(options.listen?.public ?? 8080, ARCHIVE_LIMITS.archive + 1, edge);
-  const internalServer = serve(options.listen?.internal ?? 80, RPC_BODY + 1, (request) => internal(request));
+  const internalServer = serve(options.listen?.internal ?? 80, AI_BODY + 1, (request) => internal(request));
   ports.internal = internalServer.port!;
   const egress = await startEgress(
     {

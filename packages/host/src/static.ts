@@ -13,6 +13,31 @@ export function staticHeaders(portalOrigin: string) {
   };
 }
 
+/**
+ * Passes a stream on as it arrives, up to `limit` bytes. `end` runs once, when it is over for any
+ * reason: finished, failed, too long, or the reader left.
+ */
+export function passOn(source: ReadableStream<Uint8Array>, limit: number, end: () => void): ReadableStream<Uint8Array> {
+  const reader = source.getReader();
+  let size = 0;
+  return new ReadableStream<Uint8Array>({
+    async pull(controller) {
+      try {
+        const { done, value } = await reader.read();
+        if (!done && (size += value.length) <= limit) return controller.enqueue(value);
+        if (done) controller.close();
+        else controller.error(new Error("The answer is too large"));
+      } catch (error) {
+        controller.error(error);
+      }
+      end();
+    },
+    cancel() {
+      end();
+    },
+  });
+}
+
 /** Shown instead of an error while an app is coming up; it reloads itself inside the frame. */
 export function retryPage(headers: Record<string, string>): Response {
   return new Response('<!doctype html><meta charset="utf-8"><meta http-equiv="refresh" content="2"><title>Starting</title><p>Starting…</p>', {

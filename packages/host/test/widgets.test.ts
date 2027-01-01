@@ -321,15 +321,15 @@ test("the data path cannot leave /api/", async () => {
 });
 
 test("pinned versions survive any number of deploys, even when web-app is down", async () => {
-  for (let i = 0; i < 8; i++) await deploy(APP_A, archive(APP_A, { files: [["widgets/peers/peers.html", page], ["widgets/peers/peers.js", `v${i}`]] }));
+  for (let i = 0; i < 23; i++) await deploy(APP_A, archive(APP_A, { files: [["widgets/peers/peers.html", page], ["widgets/peers/peers.js", `v${i}`]] }));
   expect((await get("inside", "/_21id/widgets/1/peers/peers.js")).status).toBe(200);
   const kept = async () => ((await (await fetch(`${host.publicUrl}/internal/apps/${APP_A}/deployments`, { headers: { authorization: "Bearer internal-token" } })).json()) as any).items.length;
-  expect(await kept()).toBe(6);
+  expect(await kept()).toBe(21);
   // Without a fresh list nothing is known to be free, so nothing is removed.
   listDown = true;
   await deploy(APP_A, archive(APP_A));
   listDown = false;
-  expect(await kept()).toBe(7);
+  expect(await kept()).toBe(22);
 });
 
 test("a suspended app serves no widget and answers no data", async () => {
