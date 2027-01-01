@@ -32,6 +32,11 @@ describe("device", () => {
     expect(await req.text()).toBe(BODY);
   });
 
+  test("fails loudly, rather than as a stranger, when the keys cannot be fetched", async () => {
+    const down = { appId: "app1", now, keysUrl: "https://keys.invalid/device", fetch: async () => new Response(null, { status: 503 }) };
+    await expect(device(request(await token()), down)).rejects.toMatchObject({ code: "keys_unavailable" });
+  });
+
   test("is null for anything 21ID did not sign for this app and this body", async () => {
     const forged = [
       request(),

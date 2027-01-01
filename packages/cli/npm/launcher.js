@@ -19,19 +19,26 @@ function binary(platform = process.platform, arch = process.arch, find = require
   }
 }
 
-module.exports = { SUPPORTED, binary };
-
-if (require.main === module) {
-  const found = binary();
+/** Runs the binary with our arguments; answers its exit code, or the signal that ended it. */
+function start(found, args, report = console.error, spawn = spawnSync) {
   if (found instanceof Error) {
-    console.error(found.message);
-    process.exit(1);
+    report(found.message);
+    return 1;
   }
-  const child = spawnSync(found, process.argv.slice(2), { stdio: "inherit" });
+  const child = spawn(found, args, { stdio: "inherit" });
   if (child.error) {
-    console.error(`21id could not start: ${child.error.message}`);
-    process.exit(1);
+    report(`21id could not start: ${child.error.message}`);
+    return 1;
   }
-  if (child.signal) process.kill(process.pid, child.signal);
-  else process.exit(child.status ?? 1);
+  return child.signal ?? child.status ?? 1;
 }
+
+/** Ends this process the way the binary ended. */
+function finish(end, host = process) {
+  if (typeof end === "string") host.kill(host.pid, end);
+  else host.exit(end);
+}
+
+module.exports = { SUPPORTED, binary, start, finish };
+
+if (require.main === module) finish(start(binary(), process.argv.slice(2)));

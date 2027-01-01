@@ -1,5 +1,5 @@
 import { afterAll, beforeAll, beforeEach, describe, expect, test } from "bun:test";
-import { api21, Api21Error, db, handleSession, kv, log, RpcError, school21, secrets, SESSION_PATH, session, verifyLaunch, visitor } from "../src/server.ts";
+import { api21, Api21Error, db, files, handleSession, kv, log, RpcError, school21, secrets, SESSION_PATH, session, verifyLaunch, visitor } from "../src/server.ts";
 
 // A stand-in for the runtime: it records each call and answers what the test queued.
 let calls: { method: string; params: any; auth: string | null }[] = [];
@@ -196,5 +196,59 @@ describe("visitors", () => {
     const from = (id?: string) => visitor(new Request("https://a.21app.uz/api/x", { headers: id ? { "x-21id-visitor": id } : {} }));
     expect(from("3F2504E0-4F89-41D3-9A0C-0305E82C3301")).toBe("3f2504e0-4f89-41d3-9a0c-0305e82c3301");
     for (const bad of [undefined, "ada", "3f2504e0-4f89-41d3-9a0c-0305e82c3301x", "'; DROP TABLE x; --"]) expect(from(bad)).toBeNull();
+  });
+});
+
+describe("files", () => {
+  test("asks the platform by name, without anybody's session", async () => {
+    await files.upload("a.txt", { type: "text/plain", size: 2, sha256: "h", maxAge: 60, userId: "u" });
+    await files.complete("up");
+    await files.link("a.txt", { download: true });
+    await files.list();
+    await files.list("p/", "c");
+    await files.remove("a.txt");
+    await files.usage();
+    expect(calls.map((c) => c.params)).toEqual(
+      [
+        ["upload", { path: "a.txt", type: "text/plain", size: 2, sha256: "h", max_age: 60, user_id: "u" }],
+        ["complete", { upload_id: "up" }],
+        ["link", { path: "a.txt", download: true }],
+        ["list", { prefix: "" }],
+        ["list", { prefix: "p/", cursor: "c" }],
+        ["remove", { path: "a.txt" }],
+        ["usage", {}],
+      ].map(([method, params]) => ({ api: "files", method, params, session: null })),
+    );
+  });
+
+  test("put and get move small files through the signed address", async () => {
+    let bytes = "";
+    let down = 200;
+    const storage = Bun.serve({
+      port: 0,
+      hostname: "127.0.0.1",
+      async fetch(request) {
+        if (request.method === "PUT") return (bytes = await request.text()), new Response();
+        return new Response(bytes, { status: down });
+      },
+    });
+    const url = `http://127.0.0.1:${storage.port}/f`;
+    let size = 2;
+    answer = (_, { method }) =>
+      Response.json({ result: method === "upload" ? { upload_id: "up", method: "PUT", url } : method === "link" ? { url } : { path: "a.txt", size } });
+    try {
+      expect(await files.put("a.txt", "hi", { type: "text/plain" })).toEqual({ path: "a.txt", size: 2 } as never);
+      expect(bytes).toBe("hi");
+      expect(new TextDecoder().decode(await files.get("a.txt"))).toBe("hi");
+      down = 403;
+      await expect(files.get("a.txt")).rejects.toThrow("Download failed (403)");
+      size = 6 * 1024 * 1024;
+      await expect(files.get("a.txt")).rejects.toThrow("up to 5 MB");
+      calls = [];
+      await expect(files.put("big", new Uint8Array(size), { type: "text/plain" })).rejects.toThrow("up to 5 MB");
+      expect(calls).toEqual([]);
+    } finally {
+      await storage.stop(true);
+    }
   });
 });

@@ -2,9 +2,10 @@ import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import { cp } from "node:fs/promises";
 import { join } from "node:path";
 import { startDev, type DevServer } from "../src/dev.ts";
+import { fakeFiles } from "../src/fake-files.ts";
 import { loadProject } from "../src/project.ts";
 import { run } from "../src/run.ts";
-import { fakeIssuer, testContext } from "./helpers.ts";
+import { fakeIssuer, tempDir, testContext } from "./helpers.ts";
 
 describe("21id dev with the music example", () => {
   const t = testContext({ fetch: async () => new Response(null, { status: 500 }) });
@@ -74,6 +75,8 @@ test("21id files puts, lists, gets and removes with the login, which never reach
       const fromIssuer = url.pathname.endsWith("/userinfo") ? null : await issuer.handle(input, init);
       if (fromIssuer) return fromIssuer;
       seen.push(`${init?.method ?? "GET"} ${url.pathname.replace(/.*\/files/, "files")}`);
+      if (url.pathname.endsWith("/usage"))
+        return Response.json({ enabled: false, bytes: 2048, files: 1, downloaded_bytes: 3 * 1024 * 1024, month: "2027-01", limits: { total_bytes: 200 * 1024 * 1024, file_bytes: 100 * 1024 * 1024, download_bytes: 5 * 1024 * 1024 * 1024, files: 10_000 } });
       if (url.pathname.endsWith("/uploads")) return Response.json({ upload_id: "u", method: "PUT", url: "https://storage.test/u", headers: {} });
       if (url.pathname.endsWith("/complete")) return Response.json({ path: "a.txt", size: 5 });
       if (url.pathname.endsWith("/links")) return Response.json({ url: "https://storage.test/d" });
@@ -91,6 +94,55 @@ test("21id files puts, lists, gets and removes with the login, which never reach
   expect(await cli("files", "get", "a.txt", "copy.txt")).toBe(1);
   expect(await cli("files", "rm", "a.txt")).toBe(0);
   expect(await cli("files", "nope")).toBe(2);
+  expect(await cli("files", "usage")).toBe(0);
+  expect(t.out.join("\n")).toContain("not enabled: ask a 21ID administrator");
+  expect(t.out.join("\n")).toContain("2 KB of 200.0 MB, 1 of 10000 files");
+  expect(await cli("files", "put", "absent.txt")).toBe(1);
   expect(storage).toEqual([null, null]);
   expect(seen).toContain("DELETE files");
+});
+
+test("the fake storage keeps the platform's rules about paths, sizes and unfinished uploads", async () => {
+  const files = await fakeFiles(tempDir());
+  const call = (method: string, params: object = {}) => files.call(method, params) as Promise<any>;
+  const refused = (code: string) => ({ code, status: 400 });
+  const upload = (path: string, more: object = {}) => call("upload", { path, type: "text/plain", size: 2, ...more });
+  const put = (url: string, body: string, type = "text/plain") => fetch(url, { method: "PUT", body, headers: { "content-type": type } });
+  try {
+    for (const path of ["", "../a", "a//b", "a\\b", 7 as any]) await expect(upload(path)).rejects.toMatchObject(refused("invalid_params"));
+    await expect(upload("a", { type: "text" })).rejects.toMatchObject(refused("invalid_params"));
+    await expect(upload("a", { size: 101 * 1024 * 1024 })).rejects.toMatchObject(refused("file_too_large"));
+    await expect(call("complete", { upload_id: "none" })).rejects.toMatchObject(refused("upload_not_found"));
+
+    const late = await upload("late", { max_age: -1 });
+    expect((await put(late.url, "hi")).status).toBe(403);
+    await expect(call("complete", { upload_id: late.upload_id })).rejects.toMatchObject(refused("upload_expired"));
+
+    const started = await upload("notes/a.txt");
+    await expect(call("complete", { upload_id: started.upload_id })).rejects.toMatchObject(refused("upload_incomplete"));
+    expect((await put(started.url, "hi", "text/html")).status).toBe(403);
+    expect((await fetch(started.url, { method: "OPTIONS" })).status).toBe(204);
+    expect((await put(started.url, "hi")).status).toBe(200);
+    expect(await call("complete", { upload_id: started.upload_id })).toMatchObject({ path: "notes/a.txt", size: 2 });
+
+    await expect(call("link", { path: "notes/a.txt", expires: 3601 })).rejects.toMatchObject(refused("invalid_params"));
+    const { url } = await call("link", { path: "notes/a.txt" });
+    expect((await fetch(url, { headers: { range: "bytes=5-" } })).status).toBe(416);
+    expect(await (await fetch(url, { headers: { range: "bytes=-1" } })).text()).toBe("i");
+    expect((await fetch(url.replace("/d/", "/d/x"))).status).toBe(403);
+
+    expect((await call("list", { prefix: "notes/" })).items.map((f: any) => f.path)).toEqual(["notes/a.txt"]);
+    expect(await call("info", { path: "notes/a.txt" })).not.toHaveProperty("key");
+    expect(await call("usage")).toMatchObject({ bytes: 2, files: 1, downloaded_bytes: 2 });
+
+    // Unfinished uploads hold their place.
+    for (const [path, mb] of [["big/1", 100], ["big/2", 99]] as const) await upload(path, { size: mb * 1024 * 1024 });
+    await expect(upload("big/3", { size: 2 * 1024 * 1024 })).rejects.toMatchObject(refused("quota_exceeded"));
+
+    expect(await call("remove", { path: "notes/a.txt" })).toEqual({ removed: "notes/a.txt" });
+    await expect(call("info", { path: "notes/a.txt" })).rejects.toMatchObject(refused("file_not_found"));
+    await expect(call("rename")).rejects.toMatchObject(refused("unknown_method"));
+  } finally {
+    files.stop();
+  }
 });

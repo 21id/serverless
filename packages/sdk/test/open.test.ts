@@ -242,3 +242,40 @@ describe("direct visit", () => {
     expect(navigated).toEqual([]);
   });
 });
+
+describe("pages outside the usual path", () => {
+  test("a link to save goes to 21ID inside it, and is followed on its own page", async () => {
+    frame();
+    const sdk = await page();
+    sdk.download("https://files.example/a");
+    expect(posted.at(-1)).toEqual({ type: "21id:open-link", url: "https://files.example/a" });
+    own();
+    sdk.download("https://files.example/b");
+    expect(navigated).toEqual(["https://files.example/b"]);
+  });
+
+  test("a file goes straight to its signed address and reports progress", async () => {
+    own();
+    const sdk = await page();
+    const progress: number[] = [];
+    await sdk.uploadFile({ upload_id: "u", expires_at: "", method: "PUT", url: "https://storage.example/u" }, new Blob(["abc"]), (n) => progress.push(n));
+    expect([sent.at(-1)!.url, progress]).toEqual(["https://storage.example/u", [3]]);
+  });
+
+  test("blocked or damaged storage still opens as a visitor", async () => {
+    own();
+    g.localStorage = { getItem: () => { throw new Error("blocked"); } };
+    storage.set("21id_session", "{damaged");
+    const app = await (await page()).open();
+    expect(app.user).toBeNull();
+    expect(app.visitor.id).toMatch(/^[0-9a-f-]{36}$/);
+  });
+
+  test("a local dev page opened directly goes to its portal", async () => {
+    own();
+    g.document = { querySelector: () => ({ getAttribute: () => "http://localhost:3001/__dev" }) };
+    void (await page()).open();
+    await Bun.sleep(0);
+    expect(navigated).toEqual(["http://localhost:3001/__dev"]);
+  });
+});

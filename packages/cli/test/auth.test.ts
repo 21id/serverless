@@ -279,3 +279,50 @@ describe("a lasting login", () => {
     expect(stored.size).toBe(0);
   });
 });
+
+describe("a network that fails", () => {
+  test("does not fail a login that only could not be named, and logout still removes the token", async () => {
+    const issuer = fakeIssuer();
+    const t = testContext({
+      fetch: async (input, init) => {
+        const { pathname } = new URL(String(input));
+        if (pathname.endsWith("/register") || pathname === "/oauth2/revoke") throw new TypeError("offline");
+        return (await issuer.handle(input, init))!;
+      },
+    });
+    const token = join(t.env.TWENTYONE_CONFIG_DIR!, "token.json");
+    expect(await run(["login"], t.context)).toBe(0);
+    expect(await Bun.file(token).exists()).toBe(true);
+    expect(await run(["logout"], t.context)).toBe(0);
+    expect(await Bun.file(token).exists()).toBe(false);
+    expect(t.err.join()).toContain("could not be told");
+  });
+});
+
+describe("answers and files that are not what they should be", () => {
+  test("a damaged token file is no login, and the config directory follows XDG", async () => {
+    const t = cli([null]);
+    const env = { ...t.env, TWENTYONE_CONFIG_DIR: undefined, XDG_CONFIG_HOME: join(t.home, "xdg") };
+    expect(await run(["login"], { ...t.context, env })).toBe(0);
+    const token = join(t.home, "xdg", "21id", "token.json");
+    await Bun.write(token, "{damaged");
+    expect(await run(["apps", "--json"], { ...t.context, env })).toBe(1);
+    expect(failure(t.out)).toBe("not_logged_in");
+    expect(await run(["apps", "--json"], { ...t.context, env: {} })).toBe(1);
+    expect(failure(t.out)).toBe("no_config_dir");
+  });
+  test("an error page instead of JSON is reported by its status", async () => {
+    const t = cli([null], () => new Response("<html>", { status: 502 }));
+    await run(["login"], t.context);
+    expect(await run(["apps", "--json"], t.context)).toBe(1);
+    expect(failure(t.out)).toBe("http_502");
+  });
+  test("a confirmation that cannot be asked for stops the command", async () => {
+    const t = cli([null], (url) =>
+      url.pathname.includes("/reauth/") ? new Response("<html>", { status: 503 }) : Response.json({ code: "confirmation_required" }, { status: 428 }),
+    );
+    await run(["login"], t.context);
+    expect(await run(["apps"], t.context)).toBe(1);
+    expect(t.err.join()).toContain("Could not ask for confirmation (503)");
+  });
+});
