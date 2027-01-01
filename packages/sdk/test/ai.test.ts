@@ -37,7 +37,17 @@ test("a visitor is refused without a call", () => {
 test("a hosted app asks its host, an app elsewhere the public address", () => {
   expect(ai(me)).toMatchObject({ baseURL: process.env.TWENTYONE_AI_URL, apiKey: "container.21mini_abc" });
   delete process.env.TWENTYONE_AI_URL;
-  expect(ai(me)).toMatchObject({ baseURL: "https://app.21id.uz/api/v1/ai", apiKey: "21mini_abc" });
+  expect(ai(me)).toMatchObject({ baseURL: "https://app.21id.uz/api/v1/ai", apiKey: "21mini_abc", defaultHeaders: {} });
+  expect(ai(me, { appKey: "<APP_KEY>" }).defaultHeaders).toEqual({ "x-21id-app-key": "<APP_KEY>" });
+  process.env.TWENTYONE_APP_KEY = "<ENV_KEY>";
+  try {
+    expect(ai(me).defaultHeaders).toEqual({ "x-21id-app-key": "<ENV_KEY>" });
+    // The host proves a hosted app: no key is sent.
+    process.env.TWENTYONE_AI_URL = "http://host/ai";
+    expect(ai(me).defaultHeaders).toEqual({});
+  } finally {
+    delete process.env.TWENTYONE_APP_KEY;
+  }
 });
 
 test("chat answers, streams and reports refusals", async () => {

@@ -77,7 +77,7 @@ beforeAll(async () => {
       url: "http://web.test",
       async fetch(request) {
         const { pathname } = new URL(request.url);
-        if (pathname.startsWith("/api/v1/ai/")) return ai(request);
+        if (pathname.startsWith("/api/internal/mini/ai/")) return ai(request);
         const body: any = request.method === "POST" ? await request.json() : null;
         if (pathname.endsWith("/apps")) return Response.json({ items: structuredClone(apps) });
         if (pathname.endsWith("/release")) {
@@ -194,9 +194,13 @@ test("everything else still ends at the ordinary limit", async () => {
 test("streams have places of their own, and leaving gives the place back", async () => {
   await deploy(NEW);
   answer = events(1000);
-  const open = await Promise.all(Array.from({ length: 10 }, () => visit("/api/chat")));
+  const from = (address: number) => visit("/api/chat", { headers: { "x-forwarded-for": `10.0.0.${address}` } });
+  const open = await Promise.all([1, 1, 1].map(from));
+  // One visitor has three places of an app; the others are still free.
+  expect((await from(1)).status).toBe(503);
+  open.push(...(await Promise.all([2, 2, 2, 3, 3, 3, 4].map(from))));
   expect(open.map((r) => r.status)).toEqual(Array(10).fill(200));
-  expect((await visit("/api/chat")).status).toBe(503);
+  expect((await from(5)).status).toBe(503);
   answer = () => new Response("quick");
   expect(await (await visit("/api/x")).text()).toBe("quick");
   await Promise.all(open.map((r) => r.body!.cancel()));
@@ -210,18 +214,20 @@ test("app servers reach the AI API with their own token and the student's sessio
   answer = () => new Response("up");
   await visit("/api/x");
   expect(env.get(APP_A)!.TWENTYONE_AI_URL).toMatch(/\/ai$/);
-  const seen: { path: string; auth: string | null; body: string }[] = [];
+  const seen: Record<string, string | null>[] = [];
   ai = async (r) => {
-    seen.push({ path: new URL(r.url).pathname, auth: r.headers.get("authorization"), body: await r.text() });
+    const named = (name: string) => r.headers.get(name);
+    seen.push({ path: new URL(r.url).pathname, auth: named("authorization"), app: named("x-21id-app"), session: named("x-21id-session"), body: await r.text() });
     return events(2)();
   };
   const call = (key: string, path = "chat/completions", init: RequestInit = { method: "POST", body: '{"a":1}' }) =>
-    fetch(`${host.internalUrl}/ai/${path}`, { ...init, headers: { authorization: `Bearer ${key}` } });
+    // A container may send what it likes: it is not passed on.
+    fetch(`${host.internalUrl}/ai/${path}`, { ...init, headers: { authorization: `Bearer ${key}`, "x-21id-app": APP_B, "x-21id-session": "forged" } });
   const token = tokens.get(APP_A)!;
   const good = await call(`${token}.21mini_abc`);
   expect(good.headers.get("content-type")).toContain("text/event-stream");
   expect(await good.text()).toBe("data: 1\n\ndata: 2\n\n");
-  expect(seen).toEqual([{ path: "/api/v1/ai/chat/completions", auth: "Bearer 21mini_abc", body: '{"a":1}' }]);
+  expect(seen).toEqual([{ path: "/api/internal/mini/ai/chat/completions", auth: "Bearer runtime-token", app: APP_A, session: "21mini_abc", body: '{"a":1}' }]);
   for (const bad of ["21mini_abc", token, `${token}.`, `nope.21mini_abc`, `${token}.a b`]) expect((await call(bad)).status).toBe(401);
   expect((await call(`${token}.21mini_abc`, "../internal/mini/apps")).status).toBe(401);
   expect((await call(`${token}.21mini_abc`, "models")).status).toBe(405);

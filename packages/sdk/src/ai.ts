@@ -57,6 +57,8 @@ export interface Ai {
   /** For any OpenAI library: `new OpenAI({ baseURL, apiKey })`. Server only: never send the key to a browser. */
   baseURL: string;
   apiKey: string;
+  /** Sent with every call: the server key of an app hosted elsewhere. Empty on 21ID hosting. */
+  defaultHeaders: Record<string, string>;
   chat(request: AiRequest & { stream: true }): Promise<AsyncGenerator<AiChunk, void>>;
   chat(request: AiRequest & { stream?: false }): Promise<AiAnswer>;
 }
@@ -87,24 +89,28 @@ async function* parts(body: ReadableStream<Uint8Array>): AsyncGenerator<AiChunk,
 }
 
 /**
- * AI for the signed-in student. A visitor (`null`) is refused as `unauthenticated`. Errors are
+ * AI for the signed-in student, from the app's server only: 21ID refuses a session on its own. An
+ * app hosted elsewhere passes its server API key as `appKey`, or sets `TWENTYONE_APP_KEY`.
+ * A visitor (`null`) is refused as `unauthenticated`. Errors are
  * `RpcError`s: `student_limit`, `app_budget` and `ai_budget` come with `retryAfter`.
  */
-export function ai(me: Session | null): Ai {
+export function ai(me: Pick<Session, "token"> | null, options: { appKey?: string } = {}): Ai {
   if (!me) throw new Api21Error("unauthenticated", "Sign in first", 401);
   // An app that 21ID hosts asks its host, which knows the app by the token of its container.
   const hosted = env("TWENTYONE_AI_URL");
   const baseURL = hosted ?? PUBLIC_URL;
   const apiKey = hosted ? `${env("TWENTYONE_RPC_TOKEN")}.${me.token}` : me.token;
+  const appKey = hosted ? undefined : (options.appKey ?? env("TWENTYONE_APP_KEY"));
+  const defaultHeaders: Record<string, string> = appKey ? { "x-21id-app-key": appKey } : {};
   async function chat(request: AiRequest): Promise<any> {
     const response = await fetch(`${baseURL}/chat/completions`, {
       method: "POST",
-      headers: { authorization: `Bearer ${apiKey}`, "content-type": "application/json" },
+      headers: { ...defaultHeaders, authorization: `Bearer ${apiKey}`, "content-type": "application/json" },
       body: JSON.stringify({ model: "21id-fast", ...request }),
       ...(hosted && { proxy: "" }),
     } as RequestInit);
     if (!response.ok) throw failure((await response.json().catch(() => null)) as AiProblem | null, response.status, Number(response.headers.get("retry-after")) || undefined);
     return request.stream ? parts(response.body!) : response.json();
   }
-  return { baseURL, apiKey, chat };
+  return { baseURL, apiKey, defaultHeaders, chat };
 }

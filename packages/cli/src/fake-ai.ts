@@ -19,6 +19,9 @@ function sample(schema: any, depth = 0): unknown {
   return type === "null" ? null : "example";
 }
 
+/** A session without the proof of the app's server, as 21ID refuses it. */
+export const serverOnly = () => problem(403, "server_only", "Call the AI API from the app's server");
+
 /** Answers one call. `allowed`: the signed-in student gave the app `ai:use`. */
 export async function fakeAi(request: Request, path: string, signedIn: boolean, allowed: boolean): Promise<Response> {
   if (!signedIn) return problem(401, "invalid_session", "The session has ended");

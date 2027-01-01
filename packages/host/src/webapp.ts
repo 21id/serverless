@@ -60,10 +60,11 @@ export function webAppClient(webApp: WebApp, token: string) {
   }
   return {
     /** A call of the AI API with its answer as it comes; the caller ends it. */
-    ai(path: string, session: string, version: string | null, body: Uint8Array<ArrayBuffer> | undefined, signal: AbortSignal): Promise<Response> {
-      const headers = new Headers({ authorization: `Bearer ${session}`, "content-type": "application/json" });
+    ai(path: string, appId: string, session: string, version: string | null, body: Uint8Array<ArrayBuffer> | undefined, signal: AbortSignal): Promise<Response> {
+      // Nothing here comes from the app's headers: the id is the one of its container's token.
+      const headers = new Headers({ authorization: `Bearer ${token}`, "x-21id-app": appId, "x-21id-session": session, "content-type": "application/json" });
       if (version) headers.set("21id-version", version);
-      return Promise.resolve(send(new Request(new URL("/api/v1/ai/" + path, webApp.url), { method: body ? "POST" : "GET", headers, body, redirect: "manual", signal })));
+      return Promise.resolve(send(new Request(new URL("/api/internal/mini/ai/" + path, webApp.url), { method: body ? "POST" : "GET", headers, body, redirect: "manual", signal })));
     },
     apps: async (): Promise<HostedApp[]> => (await request("/apps")).items,
     authorize: (access_token: string, app_id: string, action: string): Promise<{ allowed: boolean; user_id: string }> =>

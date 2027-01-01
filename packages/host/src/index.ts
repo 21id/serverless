@@ -283,11 +283,14 @@ export async function startHost(options: HostOptions) {
       const used = requests.get(app.id);
       requests.set(app.id, { day, count: used?.day === day ? used.count + 1 : 1 });
       // Long answers have places of their own, so they never take those of ordinary calls.
+      // Per address as well, so that one visitor cannot take every place of an app.
       const stream = () => {
-        const mine = hold(`stream ${app.id}`, 10);
+        const theirs = hold(`stream ${app.id} ${addressKey(client)}`, 3);
+        const mine = theirs && hold(`stream ${app.id}`, 10);
         const all = mine && hold("stream", 40);
-        if (all) return () => (mine(), all());
+        if (all) return () => (theirs(), mine(), all());
         mine?.();
+        theirs?.();
         throw busy;
       };
       const path = url.pathname + url.search;
@@ -728,7 +731,8 @@ export async function startHost(options: HostOptions) {
 
   /**
    * The AI API for app servers, which cannot reach our public address. The key is the container's
-   * own token and the student's session, so a session alone opens nothing here; web-app decides the rest.
+   * own token and the student's session, so a session alone opens nothing here. web-app gets the
+   * app from us, over the authenticated channel of the host; it decides the rest.
    */
   async function ai(request: Request, path: string): Promise<Response> {
     const [, token = "", session = ""] = /^([\w-]+)\.([\w-]+)$/.exec(bearer(request)) ?? [];
@@ -757,7 +761,7 @@ export async function startHost(options: HostOptions) {
     request.signal.addEventListener("abort", end);
     try {
       const body = request.method === "POST" ? await readLimited(request, AI_BODY) : undefined;
-      const answer = await web.ai(path, session, request.headers.get("21id-version"), body, abort.signal);
+      const answer = await web.ai(path, appId, session, request.headers.get("21id-version"), body, abort.signal);
       const headers = new Headers({ "cache-control": "no-store" });
       for (const name of ["content-type", "retry-after", "21id-version"]) {
         const value = answer.headers.get(name);

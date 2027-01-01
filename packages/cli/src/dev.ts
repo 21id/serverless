@@ -9,7 +9,7 @@ import { COMPILED } from "./assets.ts";
 import { build } from "./build.ts";
 import { CliError, type Context } from "./context.ts";
 import type { Project } from "./project.ts";
-import { fakeAi } from "./fake-ai.ts";
+import { fakeAi, serverOnly } from "./fake-ai.ts";
 import { fakeCall, student } from "./fakes.ts";
 
 /** Local data is kept under one id, so linking the project later keeps it. */
@@ -205,7 +205,8 @@ export async function startDev(
       const ai = /^\/ai\/(chat\/completions|models)$/.exec(pathname)?.[1];
       if (ai) {
         const [own, session = ""] = (request.headers.get("authorization") ?? "").replace(/^Bearer /, "").split(".");
-        return fakeAi(request, ai, own === rpcToken && sessions.has(session), scopes.includes("ai:use"));
+        if (own !== rpcToken) return serverOnly();
+        return fakeAi(request, ai, sessions.has(session), scopes.includes("ai:use"));
       }
       if (pathname !== "/rpc" || request.headers.get("authorization") !== `Bearer ${rpcToken}`)
         return new Response(null, { status: 404 });
