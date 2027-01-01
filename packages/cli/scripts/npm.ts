@@ -41,12 +41,13 @@ export async function assemble(dist: string, targets = Object.keys(TARGETS) as T
     });
     made.push(dir);
   }
-  const main = join(out, "21id");
+  // npm refuses the bare name `21id` as too similar to `uid` and `uuid`.
+  const main = join(out, "cli");
   await mkdir(join(main, "bin"), { recursive: true });
   await copyFile(join(ROOT, "npm/launcher.js"), join(main, "bin/21id.js"));
   await chmod(join(main, "bin/21id.js"), 0o755);
   await manifest(main, {
-    name: "21id",
+    name: "@21id/cli",
     ...shared,
     description: pkg.description,
     bin: { "21id": "bin/21id.js" },

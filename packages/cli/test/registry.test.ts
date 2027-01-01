@@ -1,6 +1,6 @@
 /**
- * npm has `21id` and its `@21id/cli-<platform>` binaries (scripts/publish-npm.sh). The SDK,
- * the host and the name `21id-cli` are not published: nothing may ask a registry for those.
+ * npm has `@21id/cli` and its `@21id/cli-<platform>` binaries (scripts/publish-npm.sh). The SDK,
+ * the host and the names `21id` and `21id-cli` are not there: nothing may ask a registry for those.
  */
 import { describe, expect, test } from "bun:test";
 import { join } from "node:path";
@@ -8,9 +8,9 @@ import { run } from "../src/run.ts";
 import { tempDir, testContext } from "./helpers.ts";
 
 const ROOT = join(import.meta.dir, "../../..");
-const OURS = /^(21id|21id-cli|@21id\/(?!cli-).+)$/;
+const OURS = /^(21id|21id-cli|@21id\/(?!cli(?:-|$)).+)$/;
 /** An install or run by name: `bun add -g 21id-cli`, `npx 21id`, `npm i @21id/app`. */
-const BY_NAME = /\b(?:(?:bun|npm|pnpm|yarn)\s+(?:add|install|i|x|create|dlx|exec)|bunx|npx)(?:\s+-[\w-]+)*\s+["']?(?:21id-cli(?![\w./-])|@21id\/(?!cli-))/;
+const BY_NAME = /\b(?:(?:bun|npm|pnpm|yarn)\s+(?:add|install|i|x|create|dlx|exec)|bunx|npx)(?:\s+-[\w-]+)*\s+["']?(?:21id(?:-cli)?(?![\w./-])|@21id\/(?!cli(?!\w)))/;
 
 const manifests = (root: string) =>
   [...new Bun.Glob("**/package.json").scanSync({ cwd: root, dot: true })].filter((path) => !/(^|\/)node_modules\//.test(path));
@@ -42,8 +42,8 @@ describe("unpublished package names", () => {
 
   test("no text or source tells anyone to install them by name", async () => {
     // What it must and must not catch.
-    for (const bad of ["bun add -g 21id-cli", "npm i @21id/app", "bunx 21id-cli"]) expect(bad).toMatch(BY_NAME);
-    for (const fine of ["brew install 21id/tap/id21", "bun install", "cd packages/cli && bun link", "npx 21id deploy", "npm i -g 21id"]) expect(fine).not.toMatch(BY_NAME);
+    for (const bad of ["bun add -g 21id-cli", "npm i @21id/app", "npm i @21id/client", "bunx 21id-cli", "npx 21id deploy", "npm i -g 21id"]) expect(bad).toMatch(BY_NAME);
+    for (const fine of ["brew install 21id/tap/id21", "bun install", "cd packages/cli && bun link", "npx @21id/cli deploy", "npm i -g @21id/cli"]) expect(fine).not.toMatch(BY_NAME);
     const found: string[] = [];
     for (const path of new Bun.Glob("**/*.{md,ts,js,json,html,sh,yml}").scanSync({ cwd: ROOT, dot: true })) {
       if (/(^|\/)(node_modules|dist|temp-[^/]*|coverage)\//.test(path) || path === "packages/cli/test/registry.test.ts") continue;

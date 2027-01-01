@@ -1,5 +1,5 @@
 #!/bin/sh
-# Publishes the CLI to npm: the platform packages first, then `21id`.
+# Publishes the CLI to npm: the platform packages first, then `@21id/cli`.
 #
 #   scripts/publish-npm.sh                            dry run: build, pack, show what would be sent
 #   scripts/publish-npm.sh --publish                  send it; npm asks for your 2FA code
@@ -43,8 +43,8 @@ problem() {
 version=$(node -p 'require("./package.json").version')
 who=$(npm whoami 2>/dev/null) || problem "not signed in to npm; run: npm login"
 [ -z "${who:-}" ] || npm org ls 21id "$who" 2>/dev/null | grep -q . || problem "$who is not in the npm organisation 21id"
-if npm view "21id@$version" version 2>/dev/null | grep -q .; then
-  problem "21id $version is already published; raise the version in packages/cli/package.json"
+if npm view "@21id/cli@$version" version 2>/dev/null | grep -q .; then
+  problem "@21id/cli $version is already published; raise the version in packages/cli/package.json"
 fi
 if ! changes=$(git status --porcelain 2>/dev/null); then
   problem "this is not a git checkout"
