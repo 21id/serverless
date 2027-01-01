@@ -70,4 +70,7 @@ test("chat answers, streams and reports refusals", async () => {
   }
   answer = () => Response.json({ error: { code: "student_limit", message: "No more today" } }, { status: 429, headers: { "retry-after": "60" } });
   await expect(ai(me).chat(ask)).rejects.toMatchObject({ code: "student_limit", status: 429, retryAfter: 60 });
+  // A proxy on the way answers in its own words.
+  answer = () => new Response("<html>Bad gateway</html>", { status: 502 });
+  await expect(ai(me).chat(ask)).rejects.toMatchObject({ code: "ai_unavailable", status: 502 });
 });

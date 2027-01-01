@@ -44,6 +44,7 @@ const app = (id: string, slug: string): HostedApp => ({ id, slug, status: "appro
 const apps = [app(APP_A, "one"), app(APP_B, "two")];
 let released: any[] = [];
 let releaseDown = false;
+let peopleDown = false;
 let ai: (request: Request) => Response | Promise<Response> = () => Response.json({});
 let host: Awaited<ReturnType<typeof startHost>>;
 
@@ -87,7 +88,7 @@ beforeAll(async () => {
           apps.find((a) => a.id === app_id)!.release = release;
           return new Response(null, { status: 204 });
         }
-        if (pathname.endsWith("/people")) return Response.json({ items: { u1: "ada" } });
+        if (pathname.endsWith("/people")) return peopleDown ? new Response(null, { status: 503 }) : Response.json({ items: { u1: "ada" } });
         return Response.json({ allowed: true, user_id: "u1" });
       },
     },
@@ -268,4 +269,41 @@ test("old versions make room before a deploy is refused, never the live or a pin
   expect(kept.length).toBeGreaterThanOrEqual(6);
   await small.stop();
   other.remove();
+});
+
+test("the kept versions still list when web-app cannot name who deployed", async () => {
+  await deploy(NEW);
+  peopleDown = true;
+  try {
+    const { items } = (await (await manage("deployments")).json()) as any;
+    expect(items[0]).toMatchObject({ compatibility_date: NEWEST_DATE, by: "u1", by_name: null, active: true });
+  } finally {
+    peopleDown = false;
+  }
+});
+
+test("one app has eight AI calls open at once; the next is refused, and an ended one frees its place", async () => {
+  await deploy(NEW);
+  answer = () => new Response("up");
+  await visit("/api/x");
+  const key = `${tokens.get(APP_A)}.21mini_abc`;
+  const call = () => fetch(`${host.internalUrl}/ai/models`, { headers: { authorization: `Bearer ${key}` } });
+  ai = events(1000);
+  const open = await Promise.all(Array.from({ length: 8 }, call));
+  const refused = await call();
+  expect([refused.status, ((await refused.json()) as any).error.code]).toEqual([429, "rate_limited"]);
+  await Promise.all(open.map((r) => r.body!.cancel()));
+  await Bun.sleep(100);
+  // An answer without a body gives its place back at once.
+  ai = () => new Response(null, { status: 204 });
+  for (let i = 0; i < 10; i++) expect((await call()).status).toBe(204);
+});
+
+test("only web-app asks the host to reload, and an app that answers too much or breaks is an error", async () => {
+  const refresh = (token: string) => fetch(`${host.internalUrl}/internal/refresh`, { method: "POST", headers: { authorization: `Bearer ${token}` } });
+  expect((await refresh("guess")).status).toBe(401);
+  await deploy(NEW);
+  answer = () => new Response("x".repeat(8 * 1024 * 1024 + 1));
+  const large = await visit("/api/x");
+  expect([large.status, ((await large.json()) as any).error.code]).toEqual([502, "response_too_large"]);
 });

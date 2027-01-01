@@ -92,6 +92,10 @@ describe("the AI of 21id dev", () => {
     expect(await code(await ask({}, true, false))).toEqual([403, "insufficient_scope"]);
     expect(await code(await ask({ top_p: 1 }))).toEqual([400, "unsupported_parameter"]);
     expect(await code(await ask({ model: "other" }))).toEqual([403, "model_not_allowed"]);
+    expect(await code(await ask({ temperature: 0.2 }))).toEqual([400, "unsupported_parameter"]);
+    expect(await code(await ask({ messages: [] }))).toEqual([400, "invalid_request"]);
+    const garbled = new Request("http://x/ai/chat/completions", { method: "POST", body: "{" });
+    expect(await code(await fakeAi(garbled, "chat/completions", true, true))).toEqual([400, "invalid_request"]);
   });
 
   test("answers in every shape", async () => {
@@ -101,6 +105,9 @@ describe("the AI of 21id dev", () => {
     const tool = { type: "function", function: { name: "weather", parameters: { type: "object", properties: { city: { type: "string" } } } } };
     const called = (await (await ask({ tools: [tool], tool_choice: "required" })).json()) as any;
     expect(called.choices[0]).toMatchObject({ finish_reason: "tool_calls", message: { tool_calls: [{ function: { name: "weather", arguments: '{"city":"example"}' } }] } });
+    const other = { type: "function", function: { name: "clock", parameters: { anyOf: [{ const: 7 }] } } };
+    const named = (await (await ask({ tools: [tool, other], tool_choice: { type: "function", function: { name: "clock" } } })).json()) as any;
+    expect(named.choices[0].message.tool_calls[0].function).toEqual({ name: "clock", arguments: "7" });
     const stream = await (await ask({ stream: true })).text();
     expect(stream).toContain("made-up");
     expect(stream).toEndWith("data: [DONE]\n\n");
