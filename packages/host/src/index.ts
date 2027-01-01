@@ -1,4 +1,5 @@
 import { mkdirSync, statfsSync } from "node:fs";
+import { isIP } from "node:net";
 import { join } from "node:path";
 import { DEFAULT_DATE, has } from "./compatibility.ts";
 import { errorResponse, RpcError } from "./errors.ts";
@@ -7,7 +8,8 @@ import { bearer, forwardHeaders, readJsonBody, readLimited, sameSecret, visitorI
 import { addressKey, concurrency, gate, rateLimiter } from "./limits.ts";
 import { PREVIEW_COOKIE, PREVIEW_PARAM, previewExpiry } from "./preview.ts";
 import { erasedError, Releases } from "./releases.ts";
-import { DOCS_ORIGIN, passOn, PORTAL_ORIGIN, retryPage, serveStatic, staticHeaders } from "./static.ts";
+import { DOCS_ORIGIN, passOn, PORTAL_ORIGIN, retryPage, serveStatic, staticHeaders, TELEGRAM_ORIGINS } from "./static.ts";
+import { LIMITS } from "./sql.ts";
 import { AppStore, type Store } from "./store.ts";
 import { Supervisor, type Runner } from "./supervisor.ts";
 import { ARCHIVE_LIMITS } from "./tar.ts";
@@ -70,6 +72,9 @@ export interface HostOptions {
   edgePeers?: () => Promise<string[]>;
   egress?: Pick<EgressOptions, "resolve" | "dial" | "connectionsPerMinute" | "bytesPerMinute">;
   egressBlock?: string[];
+  /** Networks (CIDR) where a whole campus shares a few addresses: limits per address are stretched there. */
+  campusNetworks?: string[];
+  campusIpMultiplier?: number;
   now?: () => number;
 }
 
@@ -84,7 +89,7 @@ export async function startHost(options: HostOptions) {
   const widgetAncestors = [
     options.portalOrigin ?? PORTAL_ORIGIN,
     `https://${appsDomain}`,
-    ...["web", "webk", "webz"].map((name) => `https://${name}.telegram.org`),
+    ...TELEGRAM_ORIGINS,
   ];
   const pageHeaders = staticHeaders(options.portalOrigin ?? PORTAL_ORIGIN);
   const web = webAppClient(options.webApp, options.runtimeToken);
@@ -96,6 +101,8 @@ export async function startHost(options: HostOptions) {
   const supervisor = new Supervisor({
     runner: options.runner,
     maxRunning: options.maxRunning,
+    // Ordered by id, so the same apps keep their places when there are more than fit.
+    reserved: () => [...apps.values()].filter((a) => a.listed && a.limits?.reserved).map((a) => a.id).sort(),
     idleMs: options.idleMs,
     now,
     env(appId, token) {
@@ -166,7 +173,32 @@ export async function startHost(options: HostOptions) {
     return loaded;
   }
 
-  const tenant = (app: HostedApp) => ({ owner: app.owner, listed: app.listed });
+  const tenant = (app: HostedApp) => ({ owner: app.owner, listed: app.listed, containers: app.limits?.containers });
+  const dbLimit = (app: HostedApp | undefined) => (app?.limits?.db_mb ? app.limits.db_mb * 1024 * 1024 : LIMITS.dbBytes);
+
+  const campus = blockList(options.campusNetworks ?? [], "CAMPUS_NETWORKS");
+  /** How many times a limit per address is stretched for this one. */
+  const scale = (address: string) =>
+    isIP(address) && campus.check(address, isIP(address) === 6 ? "ipv6" : "ipv4") ? (options.campusIpMultiplier ?? 10) : 1;
+
+  // Owners are warned once a day at most per app; web-app decides whether to message them.
+  const warned = new Map<string, number>();
+  async function checkQuota(app: HostedApp) {
+    const day = Math.floor(now() / 86_400_000);
+    if (warned.get(app.id) === day || releases.erased(app.id)) return;
+    const { db_bytes, db_used_bytes = db_bytes } = await store.sizes(app.id);
+    const limit = dbLimit(app);
+    if (db_used_bytes < limit * 0.8) return;
+    warned.set(app.id, day);
+    releases.log(app.id, "warn", `quota_warning: the database is ${Math.round((db_used_bytes / limit) * 100)}% full (${Math.round(limit / 1024 / 1024)} MB)`);
+    await web.quota({ app_id: app.id, used_bytes: db_used_bytes, limit_bytes: limit }).catch((error) => {
+      warned.delete(app.id);
+      throw error;
+    });
+  }
+  const checkQuotas = async () => {
+    for (const app of apps.values()) await checkQuota(app).catch(warn(`quota check of ${app.id}`));
+  };
 
   function lookup(host: string): HostedApp | undefined {
     const app = apps.get(names.get(host) ?? "");
@@ -185,12 +217,14 @@ export async function startHost(options: HostOptions) {
   }
 
   /** `stream` asks for the places of a long answer; without it every answer is read whole first. */
-  async function invoke(app: HostedApp, path: string, init: Init, timeoutMs: number, stream?: () => () => void) {
-    const dir = releases.activeDir(app.id);
+  async function invoke(app: HostedApp, path: string, init: Init, timeoutMs: number, stream?: () => () => void, version?: number) {
+    // `version`: the one a screen was approved for; it runs beside the live one when they differ.
+    const older = version !== undefined && version !== releases.state(app.id).active ? version : undefined;
+    const dir = older === undefined ? releases.activeDir(app.id) : releases.versionDir(app.id, older);
     if (!dir || !(await Bun.file(join(dir, "server.js")).exists())) throw new RpcError(404, "not_found", "This app has no server");
     // Checked with nothing awaited before the container is asked for: an erase cannot slip in between.
     if (releases.erased(app.id)) throw new RpcError(404, "not_found", "Unknown application");
-    const { address, release } = await supervisor.hold(app.id, tenant(app));
+    const { address, release } = await supervisor.hold(older === undefined ? app.id : `${app.id}.${older}`, tenant(app));
     const began = Date.now();
     const abort = new AbortController();
     const late = (ms: number, then = () => {}) => setTimeout(() => (abort.abort(new DOMException("Too late", "TimeoutError")), then()), ms);
@@ -251,7 +285,8 @@ export async function startHost(options: HostOptions) {
     // A bearer value is chosen by the caller, so the address is checked first, with a wider cap.
     const session = request.headers.get("authorization");
     const address = `${app.id} ip ${addressKey(client)}`;
-    if (!allow(address, session ? limit * 10 : limit) || (session && !allow(`${app.id} ${Bun.hash(session)}`, limit))) {
+    const wide = limit * scale(client);
+    if (!allow(address, session ? wide * 10 : wide) || (session && !allow(`${app.id} ${Bun.hash(session)}`, limit))) {
       throw new RpcError(429, "rate_limited", "Too many requests", { retry_after: 60 });
     }
     // Bodies and answers are buffered, so the total is capped as well as each app.
@@ -285,7 +320,7 @@ export async function startHost(options: HostOptions) {
       // Long answers have places of their own, so they never take those of ordinary calls.
       // Per address as well, so that one visitor cannot take every place of an app.
       const stream = () => {
-        const theirs = hold(`stream ${app.id} ${addressKey(client)}`, 3);
+        const theirs = hold(`stream ${app.id} ${addressKey(client)}`, Math.min(3 * scale(client), 10));
         const mine = theirs && hold(`stream ${app.id}`, 10);
         const all = mine && hold("stream", 40);
         if (all) return () => (theirs(), mine(), all());
@@ -382,6 +417,7 @@ export async function startHost(options: HostOptions) {
       await supervisor.stop(appId);
       // The supervisor only logs a failed stop; here it must not pass for success.
       await options.runner.stop(appId);
+      for (const other of await options.runner.list()) if (other.appId.startsWith(`${appId}.`)) await options.runner.stop(other.appId);
       await store.erase(appId);
       releases.remove(appId);
       releases.erasedFully(appId);
@@ -429,6 +465,7 @@ export async function startHost(options: HostOptions) {
     return Response.json({
       running: supervisor.isRunning(appId),
       ...(await store.sizes(appId)),
+      db_limit_bytes: dbLimit(apps.get(appId)),
       static_bytes: staticBytes(releases.activeDir(appId)),
       versions: releases.state(appId).versions.length,
       requests_today: used?.day === Math.floor(now() / 86_400_000) ? used.count : 0,
@@ -458,7 +495,7 @@ export async function startHost(options: HostOptions) {
   }
 
   /** File listing, one file or everything of a kept version. Always an attachment: it is user content. */
-  function versionFiles(appId: string, version: number, rest: string): Response {
+  async function versionFiles(appId: string, version: number, rest: string, client: string): Promise<Response> {
     const attachment = (body: BodyInit, type: string, name: string) =>
       new Response(body, {
         headers: {
@@ -468,7 +505,19 @@ export async function startHost(options: HostOptions) {
           "cache-control": "no-store",
         },
       });
-    if (rest === "archive") return attachment(releases.download(appId, version), "application/gzip", `version-${version}.tar.gz`);
+    if (rest === "archive") {
+      // A whole version is read and compressed: one at a time, a few a minute.
+      if (!allow(`archive ${addressKey(client)}`, 6 * scale(client))) {
+        throw new RpcError(429, "rate_limited", "Too many downloads", { retry_after: 60 });
+      }
+      const done = hold("archive", 1);
+      if (!done) throw new RpcError(503, "busy", "Another download is being prepared, try again", { retry_after: 2 });
+      try {
+        return attachment(await releases.download(appId, version), "application/gzip", `version-${version}.tar.gz`);
+      } finally {
+        done();
+      }
+    }
     if (rest === "files") return Response.json(releases.files(appId, version));
     let path: string;
     try {
@@ -481,14 +530,14 @@ export async function startHost(options: HostOptions) {
 
   /** Limits apply before web-app is asked anything, so unsigned requests cost little. */
   async function guardedDeploy(request: Request, url: URL, client: string): Promise<Response> {
-    if (!allow(`deploy ip ${addressKey(client)}`, options.requestsPerMinute ?? 120)) {
+    if (!allow(`deploy ip ${addressKey(client)}`, (options.requestsPerMinute ?? 120) * scale(client))) {
       throw new RpcError(429, "rate_limited", "Too many requests", { retry_after: 60 });
     }
     if (bearer(request).length > 4096) throw new RpcError(401, "invalid_token", "Sign in with 21ID");
     const release = hold("deploy api", 16);
     if (!release) throw new RpcError(503, "busy", "The service is busy", { retry_after: 2 });
     try {
-      return await deploy(request, url);
+      return await deploy(request, url, client);
     } finally {
       release();
     }
@@ -548,7 +597,7 @@ export async function startHost(options: HostOptions) {
   }
 
   // Deploy API for the CLI and the docs studio.
-  async function deploy(request: Request, url: URL): Promise<Response> {
+  async function deploy(request: Request, url: URL, client: string): Promise<Response> {
     const files = /^\/v1\/apps\/([0-9a-f-]{36})\/deployments\/([1-9]\d{0,8})\/(archive|files(?:\/.+)?)$/.exec(url.pathname);
     const match = files
       ? ["", files[1]!, "files"]
@@ -575,7 +624,7 @@ export async function startHost(options: HostOptions) {
     if (grant.allowed !== true) throw new RpcError(403, "forbidden", "You cannot manage this application");
     if (releases.erased(appId)) throw erasedError();
 
-    if (files) return versionFiles(appId, Number(files[2]), files[3]!);
+    if (files) return versionFiles(appId, Number(files[2]), files[3]!, client);
 
     if (resource === "deployments" && method === "POST") return publish(appId, request, grant.user_id);
     if (resource === "deployments" || resource === "rollback" || resource === "logs" || resource === "usage") {
@@ -587,6 +636,28 @@ export async function startHost(options: HostOptions) {
     else releases.deleteSecret(appId, name);
     await supervisor.stop(appId);
     return new Response(null, { status: 204 });
+  }
+
+  /** 5 seconds; a view is small, a picture at most 2 MB. Other paths than /api/ are the app's static files. */
+  async function deviceCall(app: HostedApp, input: Record<string, unknown>): Promise<Response> {
+    const path = typeof input.path === "string" ? input.path : "";
+    const post = input.method === "POST";
+    const url = new URL(path, "http://app.invalid");
+    // Only a plain path of this app, never another host or a step outside it.
+    if (!path.startsWith("/") || path.startsWith("//") || url.pathname + url.search !== path) throw new RpcError(422, "invalid_params", "Not a path of the app");
+    const headers = new Headers(input.headers as Record<string, string>);
+    const version = input.version ?? undefined;
+    if (version !== undefined && !(Number.isInteger(version) && (version as number) > 0)) throw new RpcError(422, "invalid_params", "version must be a number");
+    let response: Response;
+    if (url.pathname.startsWith("/api/")) {
+      response = await invoke(app, path, { method: post ? "POST" : "GET", headers, body: post ? new TextEncoder().encode(String(input.body ?? "")) : undefined } as Init, 5000, undefined, version as number | undefined);
+    } else {
+      const dir = version === undefined ? releases.activeDir(app.id) : releases.versionDir(app.id, version as number);
+      if (post || !dir) throw new RpcError(404, "not_found", "No such file");
+      response = await serveStatic(dir, new Request(url), url.pathname, pageHeaders);
+    }
+    const body = await readLimited(response, 2 * 1024 * 1024);
+    return new Response(body, { status: response.status });
   }
 
   /** Routes of web-app and our own jobs; each needs its token. */
@@ -620,6 +691,15 @@ export async function startHost(options: HostOptions) {
       const app = apps.get(widget[1]!);
       if (!app || app.status === "suspended") throw new RpcError(404, "not_found", "Unknown application");
       return Response.json({ data: await widgetData(app, await readJsonBody(request, 16_384)) });
+    }
+    // 21ID calls a device app, or fetches its pictures, for a screen.
+    const device = /^\/internal\/apps\/([0-9a-f-]{36})\/device$/.exec(url.pathname);
+    if (device && request.method === "POST") {
+      requireToken(options.internalToken, "Internal");
+      await started();
+      const app = apps.get(device[1]!);
+      if (!app || app.status === "suspended") throw new RpcError(404, "not_found", "Unknown application");
+      return deviceCall(app, await readJsonBody(request, 64 * 1024));
     }
     const owner = /^\/internal\/apps\/([0-9a-f-]{36})\/(deployments|rollback|logs|usage)$/.exec(url.pathname);
     if (!owner) return;
@@ -779,7 +859,8 @@ export async function startHost(options: HostOptions) {
   async function serveContainer(appId: string, request: Request): Promise<Response> {
     const { pathname } = new URL(request.url);
     if (pathname === "/bundle" && request.method === "GET") {
-      const dir = releases.activeDir(appId);
+      const version = supervisor.versionOf(bearer(request));
+      const dir = version === undefined ? releases.activeDir(appId) : releases.versionDir(appId, version);
       if (!dir) throw new RpcError(404, "not_found", "Nothing is deployed");
       return new Response(Bun.file(join(dir, "server.js")));
     }
@@ -815,7 +896,17 @@ export async function startHost(options: HostOptions) {
     } else {
       // The body was read after the token was checked: the app may have been erased meanwhile.
       if (releases.erased(appId)) throw erasedError();
-      result = await store.call(appId, method, p);
+      const app = apps.get(appId);
+      try {
+        result = await store.call(appId, method, p, dbLimit(app));
+      } catch (error) {
+        if (error instanceof RpcError && error.code === "quota_exceeded") {
+          // The developer reads it in the app's log; one line a minute is enough.
+          if (allow(`quota ${appId}`, 1)) releases.log(appId, "error", `quota_exceeded: ${error.message} (${method})`);
+          if (app) void checkQuota(app).catch(warn(`quota check of ${appId}`));
+        }
+        throw error;
+      }
     }
     return Response.json({ result });
   }
@@ -888,6 +979,7 @@ export async function startHost(options: HostOptions) {
     setInterval(() => supervisor.sweep().catch(warn("idle sweep")), 15_000),
     setInterval(() => tick().catch(warn("schedules")), 10_000),
     setInterval(() => finishErasing(), 60_000),
+    setInterval(() => void checkQuotas(), 10 * 60_000),
   ];
 
   return {
@@ -896,6 +988,7 @@ export async function startHost(options: HostOptions) {
     proxyUrl: `http://127.0.0.1:${egress.port}`,
     refresh,
     tick,
+    checkQuotas,
     sweep: () => supervisor.sweep(),
     async stop() {
       timers.forEach(clearInterval);

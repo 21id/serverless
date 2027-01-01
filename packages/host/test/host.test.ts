@@ -516,3 +516,20 @@ test("deploys are limited by owner quota, free disk and one at a time", async ()
   expect([await publish(lowDisk.publicUrl), await publish(lowDisk.publicUrl)]).toEqual([507, 429]);
   await lowDisk.stop();
 });
+
+test("21ID calls a device app and reads its files, with the internal token only", async () => {
+  const id = "7".repeat(8) + "-1111-4111-8111-111111111111";
+  hosted.push({ ...hosted[2]!, id, slug: "screens", owner: "screens", domains: [] });
+  await get("deploy.21app.uz", "/internal/refresh", { method: "POST", headers: { authorization: "Bearer runtime-token" } });
+  expect((await deploy(id, bundle(id, SERVER), "admin")).status).toBe(201);
+  const call = (body: object, token = "internal-token") =>
+    get("deploy.21app.uz", `/internal/apps/${id}/device`, { method: "POST", headers: { authorization: `Bearer ${token}` }, body: JSON.stringify(body) });
+  const sent = await call({ path: "/api/echo", method: "POST", headers: { "x-21id-device": "signed" }, body: '{"view":"home"}' });
+  const echo = (await sent.json()) as any;
+  expect(echo.body).toBe('{"view":"home"}');
+  expect(echo.headers["x-21id-device"]).toBe("signed");
+  expect(await (await call({ path: "/index.html", method: "GET" })).text()).toBe(`<h1>${id}</h1>`);
+  expect((await call({ path: "/api/echo", method: "POST" }, "runtime-token")).status).toBe(401);
+  for (const path of ["//elsewhere.example/x", "/api/../index.html", "http://elsewhere.example/"]) expect((await call({ path })).status).toBe(422);
+  expect((await call({ path: "/api/slow?ms=6000", method: "GET" })).status).toBe(504);
+}, 15_000);

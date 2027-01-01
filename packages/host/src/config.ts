@@ -1,7 +1,7 @@
 // Environment of the host service, with the checks that stop an unsafe production start.
 import { lookup } from "node:dns/promises";
 import { isIP } from "node:net";
-import { isPublicAddress } from "./egress.ts";
+import { blockList, isPublicAddress } from "./egress.ts";
 import { DOCS_ORIGIN, PORTAL_ORIGIN } from "./static.ts";
 
 export type Env = Record<string, string | undefined>;
@@ -54,6 +54,9 @@ export async function hostConfig(env: Env, resolve = async (host: string) => (aw
       throw new Error("RUNNER_URL must point to a private address; the runner must never be public");
     }
   }
+  const campusNetworks = (env.CAMPUS_NETWORKS ?? "").split(",").map((v) => v.trim()).filter(Boolean);
+  // A typo must stop the start, not silently leave a campus with one visitor's limits.
+  blockList(campusNetworks, "CAMPUS_NETWORKS");
   const sqlSocket = env.SQL_SOCKET || undefined;
   // In production the databases run in their own container, away from the secrets held here.
   if (production && !sqlSocket) throw new Error("SQL_SOCKET is required: run the sql service (see deploy/compose.yaml)");
@@ -74,5 +77,7 @@ export async function hostConfig(env: Env, resolve = async (host: string) => (aw
     directorySlug: env.DIRECTORY_SLUG || undefined,
     maxRunning: Number(env.MAX_RUNNING) || 5,
     egressBlock,
+    campusNetworks,
+    campusIpMultiplier: Number(env.CAMPUS_IP_MULTIPLIER) || 10,
   };
 }

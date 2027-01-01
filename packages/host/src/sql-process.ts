@@ -8,13 +8,14 @@ const dir = process.argv[2]!;
 let db: DatabaseSync | undefined;
 let kv: DatabaseSync | undefined;
 
-process.on("message", (message: { id: number; method: string; params: Record<string, unknown> }) => {
+process.on("message", (message: { id: number; method: string; params: Record<string, unknown>; dbBytes?: number }) => {
   try {
     const result = dispatch(
-      () => (db ??= openDatabase(join(dir, "db.sqlite"))),
+      () => (db ??= openDatabase(join(dir, "db.sqlite"), message.dbBytes)),
       () => (kv ??= openKv(join(dir, "kv.sqlite"))),
       message.method,
       message.params,
+      message.dbBytes,
     );
     process.send!({ id: message.id, result });
   } catch (error) {

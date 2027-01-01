@@ -1,4 +1,4 @@
-import { mkdirSync, readFileSync, rmSync, statSync } from "node:fs";
+import { closeSync, mkdirSync, openSync, readFileSync, readSync, rmSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { RpcError } from "./errors.ts";
 import { gate } from "./limits.ts";
@@ -29,10 +29,18 @@ interface Worker {
 }
 
 /** What the host needs from the databases, in this process or in the sql service. */
+export interface Sizes {
+  db_bytes: number;
+  db_used_bytes?: number;
+  kv_bytes: number;
+}
+
 export interface Store {
-  call(appId: string, method: string, params: Record<string, unknown>): Promise<unknown>;
-  sizes(appId: string): { db_bytes: number; kv_bytes: number } | Promise<{ db_bytes: number; kv_bytes: number }>;
+  /** `dbBytes` is the app's database limit; without it the platform's default applies. */
+  call(appId: string, method: string, params: Record<string, unknown>, dbBytes?: number): Promise<unknown>;
+  sizes(appId: string): Sizes | Promise<Sizes>;
   /** Removes the databases of an app for good; later calls for it are refused. */
+  // `db_used_bytes` leaves out the free pages that deleted rows left in the file.
   erase(appId: string): Promise<void>;
   close(): void;
 }
@@ -77,7 +85,7 @@ export class AppStore implements Store {
     return used;
   }
 
-  call(appId: string, method: string, params: Record<string, unknown>): Promise<unknown> {
+  call(appId: string, method: string, params: Record<string, unknown>, dbBytes?: number): Promise<unknown> {
     appDir(this.dataDir, appId);
     if (this.#erased.has(appId)) return Promise.reject(new RpcError(410, "app_erased", "This application was erased"));
     const queued = this.#queued.get(appId) ?? 0;
@@ -93,7 +101,7 @@ export class AppStore implements Store {
         }
         const started = performance.now();
         try {
-          return await this.#send(appId, method, params);
+          return await this.#send(appId, method, params, dbBytes);
         } finally {
           budget.ms += performance.now() - started;
         }
@@ -148,7 +156,7 @@ export class AppStore implements Store {
     return worker;
   }
 
-  async #send(appId: string, method: string, params: Record<string, unknown>): Promise<unknown> {
+  async #send(appId: string, method: string, params: Record<string, unknown>, dbBytes?: number): Promise<unknown> {
     // The previous process must be gone before the next one opens the files.
     await this.#exiting.get(appId);
     const worker = this.#worker(appId);
@@ -185,7 +193,7 @@ export class AppStore implements Store {
       resolve: (value) => (done(), resolve(value)),
       reject: (error) => (done(), reject(error)),
     });
-    worker.process.send({ id, method, params });
+    worker.process.send({ id, method, params, dbBytes });
     return promise.finally(() => (clearTimeout(timer), clearInterval(watch)));
   }
 
@@ -199,7 +207,7 @@ export class AppStore implements Store {
     this.#exiting.set(appId, exited);
   }
 
-  sizes(appId: string): { db_bytes: number; kv_bytes: number } {
+  sizes(appId: string): Sizes {
     const size = (name: string) => {
       try {
         return statSync(join(appDir(this.dataDir, appId), name)).size;
@@ -207,7 +215,9 @@ export class AppStore implements Store {
         return 0;
       }
     };
-    return { db_bytes: size("db.sqlite"), kv_bytes: size("kv.sqlite") };
+    const db_bytes = size("db.sqlite");
+    const free = db_bytes ? freeBytes(join(appDir(this.dataDir, appId), "db.sqlite")) : 0;
+    return { db_bytes, db_used_bytes: Math.max(db_bytes - free, 0), kv_bytes: size("kv.sqlite") };
   }
 
   async erase(appId: string): Promise<void> {
@@ -227,6 +237,22 @@ export class AppStore implements Store {
 
   close() {
     for (const [appId, worker] of this.#workers) this.#kill(appId, worker);
+  }
+}
+
+/** Page size and free page count from the file header, without opening the database. */
+function freeBytes(path: string): number {
+  const header = Buffer.alloc(40);
+  let file: number | undefined;
+  try {
+    file = openSync(path, "r");
+    if (readSync(file, header, 0, 40, 0) < 40) return 0;
+    const page = header.readUInt16BE(16);
+    return (page === 1 ? 65536 : page) * header.readUInt32BE(36);
+  } catch {
+    return 0;
+  } finally {
+    if (file !== undefined) closeSync(file);
   }
 }
 

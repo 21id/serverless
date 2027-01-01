@@ -16,7 +16,7 @@ export function remoteStore(socket: string): Store {
     throw new RpcError(response.status, code, message, extra);
   }
   return {
-    call: async (appId, method, params) => (await request("/call", { appId, method, params })).result,
+    call: async (appId, method, params, dbBytes) => (await request("/call", { appId, method, params, dbBytes })).result,
     sizes: (appId) => request("/sizes", { appId }),
     erase: async (appId) => void (await request("/erase", { appId })),
     close() {},

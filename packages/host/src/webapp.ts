@@ -18,7 +18,9 @@ export interface HostedApp {
   domains: string[];
   /** Origin of an app that runs elsewhere: only its widgets are served here. */
   external?: string | null;
-  /** Versions that hold an approved or submitted widget: never removed. */
+  /** Set by an administrator; absent or null fields keep the platform's defaults. */
+  limits?: { db_mb?: number | null; containers?: number | null; reserved?: boolean } | null;
+  /** Versions that hold an approved or submitted widget or device app: never removed. */
   pinned_deployments?: number[];
   /** Versions whose widgets students can see now. */
   widget_deployments?: number[];
@@ -67,6 +69,8 @@ export function webAppClient(webApp: WebApp, token: string) {
       return Promise.resolve(send(new Request(new URL("/api/internal/mini/ai/" + path, webApp.url), { method: body ? "POST" : "GET", headers, body, redirect: "manual", signal })));
     },
     apps: async (): Promise<HostedApp[]> => (await request("/apps")).items,
+    /** The database is nearly full: web-app tells the owner. */
+    quota: (body: { app_id: string; used_bytes: number; limit_bytes: number }) => request("/quota", body),
     authorize: (access_token: string, app_id: string, action: string): Promise<{ allowed: boolean; user_id: string }> =>
       request("/authorize", { access_token, app_id, action }),
     widgets: (body: { app_id: string; deployment: number; widgets: object[] }) => request("/widgets", body),

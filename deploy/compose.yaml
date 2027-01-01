@@ -31,6 +31,9 @@ services:
       HOST_INTERNAL_TOKEN: ${HOST_INTERNAL_TOKEN:?}
       RUNNER_TOKEN: ${RUNNER_TOKEN:?}
       EGRESS_BLOCK: ${EGRESS_BLOCK:?}
+      # The same two settings as web-app and auth-api.
+      CAMPUS_NETWORKS: ${CAMPUS_NETWORKS:-}
+      CAMPUS_IP_MULTIPLIER: ${CAMPUS_IP_MULTIPLIER:-10}
       WEB_APP_URL: ${WEB_APP_URL:?}
       RUNNER_URL: http://runner:7000
       SQL_SOCKET: /run/21id/sql.sock

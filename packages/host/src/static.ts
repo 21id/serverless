@@ -3,11 +3,13 @@ import { join } from "node:path";
 
 export const PORTAL_ORIGIN = "https://app.21id.uz";
 export const DOCS_ORIGIN = "https://docs.21id.uz";
+/** Telegram in a browser, every edition: the portal runs inside it, and so does what it frames. */
+export const TELEGRAM_ORIGINS = ["web", "webk", "webz"].map((name) => `https://${name}.telegram.org`);
 
 /** Headers of every page we serve: only the portal and Telegram may frame an app. */
 export function staticHeaders(portalOrigin: string) {
   return {
-    "content-security-policy": `object-src 'none'; base-uri 'none'; frame-ancestors 'self' ${portalOrigin} https://web.telegram.org`,
+    "content-security-policy": `object-src 'none'; base-uri 'none'; frame-ancestors 'self' ${portalOrigin} ${TELEGRAM_ORIGINS.join(" ")}`,
     "x-content-type-options": "nosniff",
     "referrer-policy": "no-referrer",
   };
